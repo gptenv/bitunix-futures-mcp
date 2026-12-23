@@ -1,0 +1,108 @@
+name: CI and Deploy Cloudflare Worker
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Typecheck, Test & Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit & integration tests with code coverage
+        run: npm run test:coverage
+
+      - name: Build and verify Wrangler dry-run bundle
+        run: npm run build
+
+  deploy:
+    name: Deploy Production Cloudflare Worker
+    needs: test
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure POLICY_KV namespace ID from GitHub Secret
+        env:
+          CLOUDFLARE_KV_NAMESPACE_ID: ${{ secrets.CLOUDFLARE_KV_NAMESPACE_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_KV_NAMESPACE_ID" ]; then
+            echo "ERROR: CLOUDFLARE_KV_NAMESPACE_ID secret is not set." >&2
+            exit 1
+          fi
+          node -e '
+            const fs = require("node:fs");
+            const cfg = fs.readFileSync("wrangler.jsonc", "utf8");
+            const updated = cfg.replace("replace_with_your_policy_kv_namespace_id", process.env.CLOUDFLARE_KV_NAMESPACE_ID);
+            if (updated === cfg) throw new Error("Placeholder KV namespace ID not found in wrangler.jsonc");
+            fs.writeFileSync("wrangler.jsonc", updated);
+          '
+
+      - name: Deploy Worker to Cloudflare production
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -o pipefail
+          npx wrangler deploy | tee deploy.log
+          WORKER_URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.workers\.dev' deploy.log | head -n 1 || true)
+          echo "worker_url=${WORKER_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Post-deploy live endpoint smoke test
+        env:
+          DEPLOYED_URL: ${{ steps.deploy.outputs.worker_url }}
+          CONFIGURED_URL: ${{ vars.WORKER_URL }}
+        run: |
+          TARGET_URL="${DEPLOYED_URL:-$CONFIGURED_URL}"
+          if [ -z "$TARGET_URL" ]; then
+            echo "Could not determine Worker URL for smoke test." >&2
+            exit 1
+          fi
+          echo "Verifying live Worker at $TARGET_URL"
+          HEALTH_STATUS=$(curl -sS -o /tmp/health.json -w "%{http_code}" "$TARGET_URL/health")
+          cat /tmp/health.json
+          echo ""
+          test "$HEALTH_STATUS" -eq 200
+          MCP_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "$TARGET_URL/mcp" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+          echo "Unauthenticated /mcp status: $MCP_STATUS"
+          test "$MCP_STATUS" -eq 401

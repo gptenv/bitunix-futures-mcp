@@ -226,3 +226,25 @@ Hedge-mode close grammar on Bitunix is `BUY + CLOSE` for a long and `SELL + CLOS
 ## License
 
 MIT. Copyright (c) 2026 gptenv.
+
+## Testing & Code Coverage
+
+Run the full unit and integration test suite with coverage thresholds:
+
+```bash
+npm test
+npm run test:coverage
+```
+
+## GitHub Actions CI/CD
+
+`.github/workflows/ci-deploy.yml` runs automatically on every push or pull request to `main` (and via manual `workflow_dispatch`):
+
+1. **`test` job:** Runs `npm ci`, `npm run typecheck`, `npm run test:coverage` (enforcing line/branch/function coverage thresholds), and `npm run build` (`wrangler deploy --dry-run`).
+2. **`deploy` job (on push to `main` or `workflow_dispatch` after `test` passes):** Injects `CLOUDFLARE_KV_NAMESPACE_ID` into `wrangler.jsonc` at deploy time (so no real KV namespace ID or account ID is ever committed to git), deploys the Worker to Cloudflare production, and verifies `GET /health` returns `200` and unauthenticated `POST /mcp` returns `401`.
+
+Configure these **GitHub Repository / Environment (`production`) Secrets** in your repo settings:
+
+- `CLOUDFLARE_API_TOKEN` — Cloudflare API token with Workers Scripts Edit & KV read/write permissions
+- `CLOUDFLARE_ACCOUNT_ID` — Your Cloudflare Account ID
+- `CLOUDFLARE_KV_NAMESPACE_ID` — The `POLICY_KV` namespace ID created in your Cloudflare account
