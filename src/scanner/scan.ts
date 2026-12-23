@@ -1,4 +1,4 @@
-import type { BitunixClient } from "../bitunix/client.js";
+import type { BitunixClient, SleepLike } from "../bitunix/client.js";
 import type { FundingRate, Ticker, TradingPair } from "../bitunix/types.js";
 import { HARD_MAX_LEVERAGE, type RiskPolicy } from "../policy/schema.js";
 import { toNumber } from "../util/numbers.js";
@@ -12,8 +12,14 @@ import {
   type BookMetrics,
   type TrendSnapshot,
 } from "./indicators.js";
+import { isAltcoinMarket } from "./universe.js";
 
-const MAJOR_SYMBOLS = new Set(["BTCUSDT", "ETHUSDT"]);
+const SCAN_REQUEST_CONCURRENCY = 2;
+const SCAN_BATCH_PACE_MS = 200;
+
+export interface ScanRuntimeOptions {
+  sleep?: SleepLike;
+}
 
 export interface ListMarketsInput {
   altcoinOnly?: boolean;
@@ -107,6 +113,56 @@ async function mapPool<T, R>(
   return results;
 }
 
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function createRequestGate(concurrency: number, paceMs: number, sleep: SleepLike) {
+  let active = 0;
+  let pacing = false;
+  const waiters: Array<() => void> = [];
+
+  function wake(count: number): void {
+    for (let i = 0; i < count; i += 1) {
+      const next = waiters.shift();
+      if (!next) return;
+      next();
+    }
+  }
+
+  async function acquire(): Promise<void> {
+    while (pacing || active >= concurrency) {
+      await new Promise<void>((resolve) => {
+        waiters.push(resolve);
+      });
+    }
+    active += 1;
+  }
+
+  return async function gate<T>(work: () => Promise<T>): Promise<T> {
+    await acquire();
+    try {
+      return await work();
+    } finally {
+      active -= 1;
+      if (active === 0) {
+        pacing = true;
+        await sleep(paceMs);
+        pacing = false;
+        wake(concurrency);
+      } else if (!pacing) {
+        wake(1);
+      }
+    }
+  };
+}
+
+export function deepScanCandidateLimit(topN: number): number {
+  return Math.min(Math.max(topN * 3, 12), 20);
+}
+
 function isUsdtPerp(pair: TradingPair): boolean {
   return pair.quote.toUpperCase() === "USDT" && pair.symbol.toUpperCase().endsWith("USDT");
 }
@@ -135,7 +191,7 @@ export async function listMarkets(
 
   return pairs
     .filter((pair) => (usdtOnly ? isUsdtPerp(pair) : true))
-    .filter((pair) => (input.altcoinOnly ? !MAJOR_SYMBOLS.has(pair.symbol.toUpperCase()) : true))
+    .filter((pair) => (input.altcoinOnly ? isAltcoinMarket(pair.symbol, pair.base) : true))
     .map((pair) => {
       const ticker = tickersBySymbol.get(pair.symbol.toUpperCase());
       const fund = fundingBySymbol.get(pair.symbol.toUpperCase());
@@ -279,6 +335,7 @@ export async function scanFutures(
   client: BitunixClient,
   policy: RiskPolicy,
   input: ScanInput = {},
+  runtime: ScanRuntimeOptions = {},
 ): Promise<{
   scanned: number;
   universe: number;
@@ -294,60 +351,70 @@ export async function scanFutures(
     minQuoteVolume24h: input.minQuoteVolume24h ?? 1_000_000,
   });
   const universe = markets.filter(
-    (row) => row.status === "OPEN" && row.apiSupported && row.markPrice > 0,
+    (row) => row.status === "OPEN" && row.apiSupported !== false && row.markPrice > 0,
   );
-  const candidates = universe.slice(0, Math.max(topN * 3, topN));
+  const candidates = universe.slice(0, deepScanCandidateLimit(topN));
   const policyMax = Math.min(input.maxLeverage ?? policy.maxLeverage, policy.maxLeverage, HARD_MAX_LEVERAGE);
+  const gate = createRequestGate(
+    SCAN_REQUEST_CONCURRENCY,
+    SCAN_BATCH_PACE_MS,
+    runtime.sleep ?? defaultSleep,
+  );
 
-  const scannedRows = await mapPool(candidates, 3, async (market) => {
-    const [book, k15, k1h, k4h] = await Promise.all([
-      client.getDepth(market.symbol, "50"),
-      client.getKlines(market.symbol, "15m", 200),
-      client.getKlines(market.symbol, "1h", 200),
-      client.getKlines(market.symbol, "4h", 120),
-    ]);
-    const metrics = analyzeBook(book);
-    const m15 = trendSnapshot(k15);
-    const h1 = trendSnapshot(k1h);
-    const h4 = trendSnapshot(k4h);
-    const vwap24h = vwap(last24hKlines(k15));
-    const long = scoreDirection({
-      direction: "LONG",
-      m15,
-      h1,
-      h4,
-      vwap24h,
-      mark: market.markPrice,
-      book: metrics,
-      funding8h: market.fundingRate8h,
-    });
-    const short = scoreDirection({
-      direction: "SHORT",
-      m15,
-      h1,
-      h4,
-      vwap24h,
-      mark: market.markPrice,
-      book: metrics,
-      funding8h: market.fundingRate8h,
-    });
-    const row: ScanRow = {
-      symbol: market.symbol,
-      markPrice: market.markPrice,
-      quoteVolume24h: market.quoteVolume24h,
-      spreadBps: metrics?.spreadBps ?? 0,
-      imbalance05: metrics?.imbalance05 ?? 0,
-      fundingRate8h: market.fundingRate8h,
-      vwap24h,
-      rsi14_15m: m15.rsi14,
-      atr14_15m: m15.atr14,
-      ema: { m15, h1, h4 },
-      book: metrics,
-      longScore: long.score,
-      shortScore: short.score,
-    };
-    return { row, long, short, market, m15 };
-  });
+  const scannedRows = (
+    await mapPool(candidates, SCAN_REQUEST_CONCURRENCY, async (market) => {
+      try {
+        const book = await gate(() => client.getDepth(market.symbol, "50"));
+        const k15 = await gate(() => client.getKlines(market.symbol, "15m", 200));
+        const k1h = await gate(() => client.getKlines(market.symbol, "1h", 200));
+        const k4h = await gate(() => client.getKlines(market.symbol, "4h", 120));
+
+        const metrics = analyzeBook(book);
+        const m15 = trendSnapshot(k15);
+        const h1 = trendSnapshot(k1h);
+        const h4 = trendSnapshot(k4h);
+        const vwap24h = vwap(last24hKlines(k15));
+        const long = scoreDirection({
+          direction: "LONG",
+          m15,
+          h1,
+          h4,
+          vwap24h,
+          mark: market.markPrice,
+          book: metrics,
+          funding8h: market.fundingRate8h,
+        });
+        const short = scoreDirection({
+          direction: "SHORT",
+          m15,
+          h1,
+          h4,
+          vwap24h,
+          mark: market.markPrice,
+          book: metrics,
+          funding8h: market.fundingRate8h,
+        });
+        const row: ScanRow = {
+          symbol: market.symbol,
+          markPrice: market.markPrice,
+          quoteVolume24h: market.quoteVolume24h,
+          spreadBps: metrics?.spreadBps ?? 0,
+          imbalance05: metrics?.imbalance05 ?? 0,
+          fundingRate8h: market.fundingRate8h,
+          vwap24h,
+          rsi14_15m: m15.rsi14,
+          atr14_15m: m15.atr14,
+          ema: { m15, h1, h4 },
+          book: metrics,
+          longScore: long.score,
+          shortScore: short.score,
+        };
+        return { row, long, short, market, m15 };
+      } catch {
+        return undefined;
+      }
+    })
+  ).filter((item): item is NonNullable<typeof item> => item !== undefined);
 
   const longSetups = scannedRows
     .map((item) =>

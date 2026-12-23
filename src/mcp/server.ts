@@ -46,7 +46,10 @@ export function createMcpServer(deps: ServerDeps): McpServer {
       description:
         "List Bitunix USDT perpetual markets with precision, minTradeVolume, maxLeverage, mark price, and funding. Filter by altcoin-only, USDT perpetuals, and minimum 24h quote volume.",
       inputSchema: {
-        altcoinOnly: z.boolean().optional().describe("Exclude BTCUSDT and ETHUSDT majors"),
+        altcoinOnly: z
+          .boolean()
+          .optional()
+          .describe("Exclude BTCUSDT, ETHUSDT, and tokenized metals, equities, and ETFs"),
         usdtPerpetualsOnly: z.boolean().optional().describe("Restrict to USDT-quoted perpetuals. Default true."),
         minQuoteVolume24h: z.number().nonnegative().optional(),
         symbols: z.array(z.string()).optional(),
@@ -71,7 +74,10 @@ export function createMcpServer(deps: ServerDeps): McpServer {
       description:
         "Quantitative scanner across liquid Bitunix USDT perpetuals. Computes EMA(9/21/50), 24h VWAP, RSI(14), ATR(14), spread bps, ±0.5% book imbalance, 8h-normalized funding, and liquidity walls, then ranks LONG/SHORT and hedge setups with suggested safe leverage, entry, TP, and SL. This is decision support, not a guarantee of profit.",
       inputSchema: {
-        altcoinOnly: z.boolean().optional().describe("Default true"),
+        altcoinOnly: z
+          .boolean()
+          .optional()
+          .describe("Default true. Excludes majors and tokenized metals, equities, and ETFs."),
         topN: z.number().int().min(1).max(20).optional(),
         minQuoteVolume24h: z.number().nonnegative().optional(),
       },

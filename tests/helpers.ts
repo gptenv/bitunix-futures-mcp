@@ -17,7 +17,9 @@ export function jsonResponse(data: unknown, status = 200): Response {
   });
 }
 
-export function createMockFetch(handler: (req: RecordedRequest) => unknown): {
+export function createMockFetch(
+  handler: (req: RecordedRequest) => unknown | Promise<unknown>,
+): {
   fetchImpl: FetchLike;
   calls: RecordedRequest[];
 } {
@@ -31,7 +33,7 @@ export function createMockFetch(handler: (req: RecordedRequest) => unknown): {
       body: typeof init?.body === "string" ? init.body : undefined,
     };
     calls.push(recorded);
-    const data = handler(recorded);
+    const data = await handler(recorded);
     if (data instanceof Response) return data;
     return jsonResponse(data);
   };

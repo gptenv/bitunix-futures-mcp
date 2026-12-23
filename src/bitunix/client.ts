@@ -55,6 +55,8 @@ export class BitunixApiError extends Error {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+export type SleepLike = (ms: number) => Promise<void>;
+
 export interface BitunixClientOptions {
   baseUrl: string;
   apiKey?: string;
@@ -62,6 +64,19 @@ export interface BitunixClientOptions {
   fetchImpl?: FetchLike;
   now?: () => number;
   nonceFactory?: () => string;
+  sleep?: SleepLike;
+}
+
+const RATE_LIMIT_RETRY_DELAYS_MS = [500, 1500, 3000] as const;
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function isRateLimited(error: unknown): boolean {
+  return error instanceof BitunixApiError && (error.code === 10006 || error.httpStatus === 429);
 }
 
 interface RequestOptions {
@@ -87,6 +102,7 @@ export class BitunixClient {
   private readonly fetchImpl: FetchLike;
   private readonly now: () => number;
   private readonly nonceFactory: () => string;
+  private readonly sleep: SleepLike;
 
   constructor(options: BitunixClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -95,6 +111,7 @@ export class BitunixClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? Date.now;
     this.nonceFactory = options.nonceFactory ?? createNonce;
+    this.sleep = options.sleep ?? defaultSleep;
   }
 
   hasCredentials(): boolean {
@@ -361,6 +378,25 @@ export class BitunixClient {
   }
 
   async request<T>(method: "GET" | "POST", path: string, options: RequestOptions = {}): Promise<T> {
+    const retryDelays = method === "GET" ? RATE_LIMIT_RETRY_DELAYS_MS : [];
+    let attempt = 0;
+    while (true) {
+      try {
+        return await this.requestOnce<T>(method, path, options);
+      } catch (error) {
+        const delay = retryDelays[attempt];
+        if (delay === undefined || !isRateLimited(error)) throw error;
+        attempt += 1;
+        await this.sleep(delay);
+      }
+    }
+  }
+
+  private async requestOnce<T>(
+    method: "GET" | "POST",
+    path: string,
+    options: RequestOptions = {},
+  ): Promise<T> {
     const query = options.query ?? {};
     const queryString = serializeQueryParams(query);
     const bodyString =
