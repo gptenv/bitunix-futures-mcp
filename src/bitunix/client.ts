@@ -18,15 +18,38 @@ import type {
 } from "./types.js";
 import { toNumber } from "../util/numbers.js";
 
+export const BITUNIX_ERROR_HINTS: Readonly<Record<number, string>> = {
+  403: "API key lacks permission for this operation (enable Futures Trade; keep withdrawals disabled)",
+  10004: "Request IP is not in the Bitunix API key IP whitelist",
+  10005: "Bitunix rate limit exceeded; retry with backoff",
+  10006: "Request frequency too high; slow down polling",
+  10007: "Bitunix signature mismatch; check BITUNIX_API_SECRET and system clock",
+  10010: "Nonce length must be < 64 characters",
+  10011: "Request timestamp must be within 60,000 ms of Bitunix server time",
+  20003: "Insufficient available balance in futures account",
+  20005: "Invalid leverage for this symbol",
+  20006: "Cannot change leverage or margin mode while open orders exist on this symbol",
+  20009: "Cannot change position mode while open positions or orders exist",
+  30004: "Position does not exist",
+  30013: "Order quantity exceeds symbol maximum order volume",
+  30018: "Reduce-only rejected because no matching open position exists",
+  30019: "Reduce-only order cannot be in the same direction as the open position",
+  30039: "Order quantity exceeds symbol maximum order quantity",
+  30042: "Duplicate clientId; generate a unique clientId per order",
+};
+
 export class BitunixApiError extends Error {
   readonly code: number | undefined;
   readonly httpStatus: number | undefined;
+  readonly hint: string | undefined;
 
   constructor(message: string, options?: { code?: number; httpStatus?: number }) {
-    super(message);
+    const hint = options?.code !== undefined ? BITUNIX_ERROR_HINTS[options.code] : undefined;
+    super(hint ? `${message} (${hint})` : message);
     this.name = "BitunixApiError";
     this.code = options?.code;
     this.httpStatus = options?.httpStatus;
+    this.hint = hint;
   }
 }
 
@@ -132,10 +155,22 @@ export class BitunixClient {
     return this.request<FundingRate[]>("GET", "/api/v1/futures/market/funding_rate/batch");
   }
 
-  async getFundingRate(symbol: string): Promise<FundingRate[]> {
-    return this.request<FundingRate[]>("GET", "/api/v1/futures/market/funding_rate", {
-      query: { symbol },
-    });
+  async getFundingRate(symbol: string): Promise<FundingRate | undefined> {
+    const data = await this.request<FundingRate | FundingRate[]>(
+      "GET",
+      "/api/v1/futures/market/funding_rate",
+      { query: { symbol } },
+    );
+    if (Array.isArray(data)) return data[0];
+    return data ?? undefined;
+  }
+
+  async getPositionMode(): Promise<{ positionMode: "ONE_WAY" | "HEDGE" | string }> {
+    return this.request<{ positionMode: "ONE_WAY" | "HEDGE" | string }>(
+      "GET",
+      "/api/v1/futures/account/position_mode",
+      { auth: true },
+    );
   }
 
   async getAccount(marginCoin = "USDT"): Promise<FuturesAccount> {
@@ -332,7 +367,8 @@ export class BitunixClient {
       method === "POST" && options.body !== undefined ? compactJson(options.body) : "";
 
     const url = new URL(path, `${this.baseUrl}/`);
-    for (const [key, value] of Object.entries(query)) {
+    for (const key of Object.keys(query).sort()) {
+      const value = query[key];
       if (value === undefined || value === null) continue;
       url.searchParams.set(key, String(value));
     }

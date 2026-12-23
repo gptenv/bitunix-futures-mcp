@@ -93,6 +93,22 @@ export function assertMinTradeVolume(qty: string, minTradeVolume: string): void 
   }
 }
 
+export function assertMaxTradeVolume(
+  qty: string,
+  orderType: "LIMIT" | "MARKET",
+  limits: { maxLimitOrderVolume?: string; maxMarketOrderVolume?: string },
+): void {
+  const maxRaw = orderType === "LIMIT" ? limits.maxLimitOrderVolume : limits.maxMarketOrderVolume;
+  if (!maxRaw) return;
+  const maxNum = Number(maxRaw);
+  if (!Number.isFinite(maxNum) || maxNum <= 0) return;
+  if (compareDecimal(qty, maxRaw) > 0) {
+    throw new PrecisionError(
+      `Quantity ${qty} exceeds ${orderType} max order volume ${maxRaw}`,
+    );
+  }
+}
+
 export function decimalsOf(precision: number): number {
   return Math.max(0, precision);
 }

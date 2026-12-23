@@ -24,7 +24,7 @@ import {
 } from "../policy/schema.js";
 import type { PolicyStore } from "../policy/store.js";
 import { startOfUtcDayMs, toNumber } from "../util/numbers.js";
-import { assertMinTradeVolume, PrecisionError, roundDecimal } from "./precision.js";
+import { assertMaxTradeVolume, assertMinTradeVolume, PrecisionError, roundDecimal } from "./precision.js";
 
 
 export class TradeRejectedError extends Error {
@@ -75,6 +75,7 @@ export interface ClosePositionInput {
   qty?: string | number;
   orderType?: "LIMIT" | "MARKET";
   price?: string | number;
+  effect?: "IOC" | "FOK" | "GTC" | "POST_ONLY";
   source?: TradeSource;
 }
 
@@ -110,15 +111,17 @@ export class TradingEngine {
     this.client.requireCredentials();
     const account = await this.client.getAccount("USDT");
     const available = toNumber(account.available);
+    const crossUnrealizedPNL = toNumber(account.crossUnrealizedPNL);
+    const effectiveAvailable = Math.max(0, available + Math.min(0, crossUnrealizedPNL));
     const frozen = toNumber(account.frozen);
     const margin = toNumber(account.margin);
-    const unrealized =
-      toNumber(account.crossUnrealizedPNL) + toNumber(account.isolationUnrealizedPNL);
+    const unrealized = crossUnrealizedPNL + toNumber(account.isolationUnrealizedPNL);
     const equity = available + frozen + margin + unrealized;
     const marginRate = equity > 0 ? margin / equity : 0;
     return {
       marginCoin: account.marginCoin,
       available,
+      effectiveAvailable,
       frozen,
       margin,
       transfer: toNumber(account.transfer),
@@ -379,19 +382,26 @@ export class TradingEngine {
       : [];
     const position = positions.find((row) => row.positionId === input.positionId) ?? positions[0];
     const pair = await this.getPair(symbol);
-    const payload = {
+    const tpPrice =
+      input.tpPrice !== undefined
+        ? roundDecimal(input.tpPrice, pair.quotePrecision, "nearest")
+        : undefined;
+    const slPrice =
+      input.slPrice !== undefined
+        ? roundDecimal(input.slPrice, pair.quotePrecision, "nearest")
+        : undefined;
+    const payload: {
+      symbol: string;
+      positionId: string;
+      tpPrice?: string;
+      tpStopType?: "MARK_PRICE" | "LAST_PRICE";
+      slPrice?: string;
+      slStopType?: "MARK_PRICE" | "LAST_PRICE";
+    } = {
       symbol,
       positionId: input.positionId,
-      tpPrice:
-        input.tpPrice !== undefined
-          ? roundDecimal(input.tpPrice, pair.quotePrecision, "nearest")
-          : undefined,
-      slPrice:
-        input.slPrice !== undefined
-          ? roundDecimal(input.slPrice, pair.quotePrecision, "nearest")
-          : undefined,
-      tpStopType: "MARK_PRICE" as const,
-      slStopType: "MARK_PRICE" as const,
+      ...(tpPrice !== undefined ? { tpPrice, tpStopType: "MARK_PRICE" as const } : {}),
+      ...(slPrice !== undefined ? { slPrice, slStopType: "MARK_PRICE" as const } : {}),
     };
 
     const checks = [...auto.checks];
@@ -404,6 +414,20 @@ export class TradingEngine {
         positionSide: position.side === "SHORT" ? "SHORT" : "LONG",
       });
       checks.push(...slCheck.checks);
+    }
+    if (position && payload.tpPrice) {
+      const posSide: PositionSide = position.side === "SHORT" ? "SHORT" : "LONG";
+      const entryPrice = toNumber(position.avgOpenPrice);
+      const tp = toNumber(payload.tpPrice);
+      const tpOk = posSide === "LONG" ? tp > entryPrice : tp < entryPrice;
+      checks.push({
+        name: "takeProfitSide",
+        ok: tpOk,
+        detail:
+          posSide === "LONG"
+            ? `LONG take-profit ${tp} must be above avgOpenPrice ${entryPrice}`
+            : `SHORT take-profit ${tp} must be below avgOpenPrice ${entryPrice}`,
+      });
     }
     const risk: GuardResult = {
       ok: checks.every((check) => check.ok),
@@ -498,6 +522,10 @@ export class TradingEngine {
         ? hedgeCloseSide(position.side === "SHORT" ? "SHORT" : "LONG")
         : oneWayCloseSide(position.side === "SHORT" ? "SHORT" : "LONG");
 
+    const closeOrderType = input.orderType ?? "MARKET";
+    if (!fullClose && closeOrderType === "LIMIT" && input.price === undefined) {
+      throw new TradeRejectedError("LIMIT close orders require price");
+    }
     const payload: PlaceOrderRequest | { positionId: string } = fullClose
       ? { positionId: input.positionId }
       : {
@@ -506,12 +534,14 @@ export class TradingEngine {
           side,
           tradeSide: "CLOSE",
           positionId: input.positionId,
-          orderType: input.orderType ?? "MARKET",
-          price:
-            (input.orderType ?? "MARKET") === "LIMIT" && input.price !== undefined
-              ? roundDecimal(input.price, pair.quotePrecision, "nearest")
-              : undefined,
-          reduceOnly: true,
+          orderType: closeOrderType,
+          ...(closeOrderType === "LIMIT" && input.price !== undefined
+            ? {
+                price: roundDecimal(input.price, pair.quotePrecision, "nearest"),
+                effect: input.effect ?? "GTC",
+              }
+            : {}),
+          ...(account.positionMode === "ONE_WAY" ? { reduceOnly: true } : {}),
           clientId: clientId(),
         };
 
@@ -560,6 +590,7 @@ export class TradingEngine {
     const qty = roundDecimal(input.qty, market.pair.basePrecision, "down");
     try {
       assertMinTradeVolume(qty, market.pair.minTradeVolume);
+      assertMaxTradeVolume(qty, input.orderType, market.pair);
     } catch (error) {
       if (error instanceof PrecisionError) {
         throw new TradeRejectedError(error.message);
@@ -647,6 +678,22 @@ export class TradingEngine {
       risk.reasons = risk.checks.filter((check) => !check.ok).map((check) => check.detail);
     }
 
+    const resolvedLeverage = leverage ?? policy.maxLeverage;
+    if (
+      resolvedLeverage < market.pair.minLeverage ||
+      resolvedLeverage > market.pair.maxLeverage
+    ) {
+      risk.checks.push({
+        name: "symbolLeverageBounds",
+        ok: false,
+        detail: `Leverage ${resolvedLeverage}x is outside ${symbol} bounds [${market.pair.minLeverage}x, ${market.pair.maxLeverage}x]`,
+      });
+      risk.ok = false;
+      risk.reasons = risk.checks.filter((check) => !check.ok).map((check) => check.detail);
+    }
+
+    const shouldSetReduceOnly =
+      input.reduceOnly === true || (input.tradeSide === "CLOSE" && positionMode === "ONE_WAY");
     const payload: PlaceOrderRequest = {
       symbol,
       qty,
@@ -654,7 +701,7 @@ export class TradingEngine {
       tradeSide: input.tradeSide,
       orderType: input.orderType,
       clientId: input.clientId ?? clientId(),
-      reduceOnly: input.tradeSide === "CLOSE" ? true : Boolean(input.reduceOnly),
+      ...(shouldSetReduceOnly ? { reduceOnly: true } : {}),
     };
     if (price !== undefined) payload.price = price;
     if (positionId) payload.positionId = positionId;
@@ -712,6 +759,9 @@ export class TradingEngine {
     if (pair.symbolStatus !== "OPEN") {
       throw new TradeRejectedError(`${symbol} is not open for trading (${pair.symbolStatus})`);
     }
+    if (pair.isApiSupported === false) {
+      throw new TradeRejectedError(`${symbol} does not support API trading (isApiSupported=false)`);
+    }
     return pair;
   }
 
@@ -754,8 +804,11 @@ export class TradingEngine {
     ]);
     const realized = history.orderList.reduce((sum, order) => sum + toNumber(order.realizedPNL), 0);
     const unrealized = positions.reduce((sum, position) => sum + toNumber(position.unrealizedPNL), 0);
+    const available = toNumber(account.available);
+    const crossUnrealizedPNL = toNumber(account.crossUnrealizedPNL);
+    const effectiveAvailableUsdt = Math.max(0, available + Math.min(0, crossUnrealizedPNL));
     return {
-      availableUsdt: toNumber(account.available),
+      availableUsdt: effectiveAvailableUsdt,
       openMarginUsdt:
         toNumber(account.margin) ||
         positions.reduce((sum, position) => sum + toNumber(position.margin), 0),
