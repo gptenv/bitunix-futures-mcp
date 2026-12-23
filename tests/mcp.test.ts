@@ -3,15 +3,24 @@ import { describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "../src/mcp/server.js";
+import { MemoryAutotradeStore } from "../src/autotrade/store.js";
+import { AutotradeEngine, resetAutotradeEngineForTests } from "../src/autotrade/engine.js";
 import { createTestEngine } from "./helpers.js";
 
 describe("MCP tool surface", () => {
   it("exposes the required tools with read-only annotations on market tools", async () => {
+    resetAutotradeEngineForTests();
     const runtime = await createTestEngine();
     const server = createMcpServer({
       client: runtime.client,
       policies: runtime.store,
       engine: runtime.engine,
+      autotrade: new AutotradeEngine({
+        client: runtime.client,
+        policies: runtime.store,
+        engine: runtime.engine,
+        store: new MemoryAutotradeStore(),
+      }),
     });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
@@ -35,7 +44,13 @@ describe("MCP tool surface", () => {
       "bitunix_set_leverage_and_margin_mode",
       "bitunix_set_position_tpsl",
       "bitunix_set_risk_policy",
-    ]);
+      "bitunix_autotrade_configure",
+      "bitunix_autotrade_start",
+      "bitunix_autotrade_status",
+      "bitunix_autotrade_stop",
+      "bitunix_autotrade_tick",
+      "bitunix_autotrade_triggers",
+    ].sort());
 
     const listMarkets = listed.tools.find((tool) => tool.name === "bitunix_list_markets");
     const placeOrder = listed.tools.find((tool) => tool.name === "bitunix_place_order");

@@ -49,6 +49,7 @@ describe("Bitunix double-SHA256 signing", () => {
       apiKey: "test-key",
       apiSecret: "super-secret-value",
       fetchImpl,
+      paceMs: 0,
       now: () => 1_700_000_000_000,
       nonceFactory: () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     });
@@ -81,6 +82,7 @@ describe("Bitunix double-SHA256 signing", () => {
       apiKey: "test-key",
       apiSecret: "super-secret-value",
       fetchImpl,
+      paceMs: 0,
       now: () => 1_700_000_000_000,
       nonceFactory: () => "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     });

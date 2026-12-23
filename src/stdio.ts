@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { AutotradeEngine } from "./autotrade/engine.js";
+import { MemoryAutotradeStore } from "./autotrade/store.js";
 import { BitunixClient } from "./bitunix/client.js";
 import { loadConfig } from "./config.js";
 import { logError, logInfo } from "./logger.js";
@@ -17,7 +19,13 @@ async function main(): Promise<void> {
   });
   const policies = new FilePolicyStore(config.policyPath);
   const engine = new TradingEngine(client, policies);
-  const server = createMcpServer({ client, policies, engine, secrets });
+  const autotrade = new AutotradeEngine({
+    client,
+    policies,
+    engine,
+    store: new MemoryAutotradeStore(),
+  });
+  const server = createMcpServer({ client, policies, engine, secrets, autotrade });
   const transport = new StdioServerTransport();
   await server.connect(transport);
   logInfo("Bitunix futures MCP server running on stdio", secrets);

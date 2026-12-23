@@ -17,6 +17,9 @@
   "secrets": {
     "required": ["BITUNIX_API_KEY", "BITUNIX_API_SECRET", "MCP_AUTH_TOKEN"]
   },
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
   "kv_namespaces": [
     {
       "binding": "POLICY_KV",

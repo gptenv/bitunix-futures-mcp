@@ -15,7 +15,7 @@ import {
 import { isAltcoinMarket } from "./universe.js";
 
 const SCAN_REQUEST_CONCURRENCY = 2;
-const SCAN_BATCH_PACE_MS = 200;
+const SCAN_BATCH_PACE_MS = 0;
 
 export interface ScanRuntimeOptions {
   sleep?: SleepLike;

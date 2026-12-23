@@ -23,7 +23,7 @@ import {
   type RiskPolicy,
 } from "../policy/schema.js";
 import type { PolicyStore } from "../policy/store.js";
-import { startOfUtcDayMs, toNumber } from "../util/numbers.js";
+import { startOfZonedDayMs, toNumber } from "../util/numbers.js";
 import { assertMaxTradeVolume, assertMinTradeVolume, PrecisionError, roundDecimal } from "./precision.js";
 
 
@@ -312,7 +312,7 @@ export class TradingEngine {
       source,
     });
 
-    const snapshot = await this.accountRiskSnapshot();
+    const snapshot = await this.accountRiskSnapshot(policy);
     const hedgeMargin = evaluateHedgePairMargin({
       policy,
       longMarginUsdt: longOrder.marginRequiredUsdt,
@@ -646,7 +646,7 @@ export class TradingEngine {
 
     const qtyNum = toNumber(qty);
     const marginRequiredUsdt = estimateInitialMargin(qtyNum, entryPrice, leverage ?? policy.maxLeverage);
-    const snapshot = await this.accountRiskSnapshot();
+    const snapshot = await this.accountRiskSnapshot(policy);
 
     const risk = evaluateOpenRisk({
       policy,
@@ -785,22 +785,30 @@ export class TradingEngine {
     }
   }
 
-  private async accountRiskSnapshot(): Promise<{
+  async accountRiskSnapshot(policy?: RiskPolicy): Promise<{
     availableUsdt: number;
     openMarginUsdt: number;
     dailyPnlUsdt: number;
+    unrealizedPnlUsdt: number;
+    realizedPnlUsdt: number;
   }> {
+    const resolved = policy ?? (await this.policies.load());
     if (!this.client.hasCredentials()) {
       return {
         availableUsdt: Number.POSITIVE_INFINITY,
         openMarginUsdt: 0,
         dailyPnlUsdt: 0,
+        unrealizedPnlUsdt: 0,
+        realizedPnlUsdt: 0,
       };
     }
     const [account, positions, history] = await Promise.all([
       this.client.getAccount("USDT"),
       this.client.getPendingPositions(),
-      this.client.getHistoryOrders({ startTime: startOfUtcDayMs(), limit: 100 }),
+      this.client.getHistoryOrders({
+        startTime: startOfZonedDayMs(Date.now(), resolved.dailyLossTimezone),
+        limit: 100,
+      }),
     ]);
     const realized = history.orderList.reduce((sum, order) => sum + toNumber(order.realizedPNL), 0);
     const unrealized = positions.reduce((sum, position) => sum + toNumber(position.unrealizedPNL), 0);
@@ -813,6 +821,8 @@ export class TradingEngine {
         toNumber(account.margin) ||
         positions.reduce((sum, position) => sum + toNumber(position.margin), 0),
       dailyPnlUsdt: realized + unrealized,
+      unrealizedPnlUsdt: unrealized,
+      realizedPnlUsdt: realized,
     };
   }
 }

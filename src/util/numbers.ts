@@ -37,3 +37,49 @@ export function startOfUtcDayMs(nowMs: number = Date.now()): number {
   const date = new Date(nowMs);
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
 }
+
+function zonedParts(nowMs: number, timeZone: string): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(nowMs));
+  const read = (type: Intl.DateTimeFormatPartTypes): number =>
+    Number(parts.find((part) => part.type === type)?.value ?? "0");
+  return {
+    year: read("year"),
+    month: read("month"),
+    day: read("day"),
+    hour: read("hour"),
+    minute: read("minute"),
+    second: read("second"),
+  };
+}
+
+/** UTC instant of local midnight for `timeZone` on the zoned calendar day containing `nowMs`. */
+export function startOfZonedDayMs(nowMs: number = Date.now(), timeZone = "UTC"): number {
+  if (timeZone === "UTC") return startOfUtcDayMs(nowMs);
+  const local = zonedParts(nowMs, timeZone);
+  let guess = Date.UTC(local.year, local.month - 1, local.day, 0, 0, 0);
+  for (let i = 0; i < 4; i += 1) {
+    const seen = zonedParts(guess, timeZone);
+    const seenAsUtc = Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute, seen.second);
+    const offset = seenAsUtc - guess;
+    const next = Date.UTC(local.year, local.month - 1, local.day, 0, 0, 0) - offset;
+    if (next === guess) break;
+    guess = next;
+  }
+  return guess;
+}

@@ -33,6 +33,7 @@ describe("official Bitunix OpenAPI spec compliance", () => {
       fetchImpl,
       now: () => 1_700_000_000_000,
       nonceFactory: () => "0123456789abcdef0123456789abcdef",
+      paceMs: 0,
     });
 
     const funding = await client.getFundingRate("SOLUSDT");
@@ -48,7 +49,7 @@ describe("official Bitunix OpenAPI spec compliance", () => {
     const { fetchImpl } = createMockFetch(() =>
       new Response(JSON.stringify({ code: 10011, msg: "Timestamp expired" }), { status: 200 }),
     );
-    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl });
+    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl, paceMs: 0 });
     await assert.rejects(
       () => client.getTickers(),
       (err: unknown) => {
@@ -70,6 +71,7 @@ describe("official Bitunix OpenAPI spec compliance", () => {
       fetchImpl,
       now: () => 1_700_000_000_000,
       nonceFactory: () => "0123456789abcdef0123456789abcdef",
+      paceMs: 0,
     });
 
     await client.getHistoryOrders({ symbol: "SOLUSDT", startTime: 1000, endTime: 2000, limit: 10 });

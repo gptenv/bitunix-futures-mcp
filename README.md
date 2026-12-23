@@ -20,7 +20,8 @@ A thin local stdio entrypoint is also included for development (`node dist/index
 | `minUnallocatedReserveUsdt` | `100` | Opening orders are refused if post-trade free USDT would fall below this floor. |
 | `maxMarginPerTradeUsdt` | `100` | Per-order initial-margin cap. |
 | `maxTotalOpenMarginUsdt` | `280` | Account-level open-margin cap. |
-| `maxDailyLossUsdt` | `25` | Blocks new opens after the UTC-day realized + unrealized loss reaches this amount. Closes, reduce-only orders, and cancels stay allowed. |
+| `maxDailyLossUsdt` | `25` | Blocks new opens after the trading-day realized + unrealized loss reaches this amount. The day boundary uses `dailyLossTimezone` (`America/Toronto` by default, or `UTC`). Closes, reduce-only orders, and cancels stay allowed. |
+| `dailyLossTimezone` | `America/Toronto` | Aligns the daily-loss circuit breaker with the configured local trading day. |
 | `requireStopLoss` | `true` | Opening orders need `slPrice` on the correct side of entry. |
 
 Live trading is a two-step opt-in: set `dryRun` to `false`, and for automations also set `preauthorizedTrading` to `true`.
@@ -193,6 +194,19 @@ Public market tools work without Bitunix credentials. Account, position, and tra
 - `bitunix_set_position_tpsl`
 - `bitunix_cancel_order`
 - `bitunix_close_position`
+
+### Autotrade
+
+- `bitunix_autotrade_status`
+- `bitunix_autotrade_configure`
+- `bitunix_autotrade_start`
+- `bitunix_autotrade_stop`
+- `bitunix_autotrade_triggers`
+- `bitunix_autotrade_tick`
+
+The autonomous engine deploys `STOPPED` and `dryRun: true`. Live mode requires `bitunix_autotrade_start` with `mode: "live"` and `confirmLive: true`. Autotrade entries keep a hard `>= 100 USDT` unallocated reserve, `ISOLATED` margin, leverage `<= 5`, mandatory stop-loss inside 40% of theoretical liquidation distance, per-symbol cooldowns, and a per-minute order cap (max 12).
+
+On Cloudflare, autotrade config, triggers, event log, order-rate counters, and the one-time safe-boot marker are persisted in the `POLICY_KV` namespace (keys prefixed `autotrade:`); without KV the server falls back to in-memory state. Because Workers cannot keep an in-process timer loop alive between requests, a Cron Trigger (`* * * * *` in `wrangler.jsonc`) runs the Worker's `scheduled` handler, which performs one analyze/trigger/plan tick whenever the persisted engine state is `RUNNING` and does nothing while it is `STOPPED`. `bitunix_autotrade_stop` is the emergency kill switch.
 
 Write tools honor `dryRun`. Quantity is rounded **down** to `basePrecision`; prices are rounded to `quotePrecision`; size is checked against `minTradeVolume`.
 

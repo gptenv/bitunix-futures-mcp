@@ -1,3 +1,5 @@
+import { AutotradeEngine } from "../src/autotrade/engine.js";
+import { MemoryAutotradeStore } from "../src/autotrade/store.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -59,6 +61,12 @@ describe("MCP end-to-end integration across all 14 tools", () => {
       client: runtime.client,
       policies: runtime.store,
       engine: runtime.engine,
+      autotrade: new AutotradeEngine({
+        client: runtime.client,
+        policies: runtime.store,
+        engine: runtime.engine,
+        store: new MemoryAutotradeStore(),
+      }),
     });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);

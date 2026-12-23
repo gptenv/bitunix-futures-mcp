@@ -65,6 +65,8 @@ export interface BitunixClientOptions {
   now?: () => number;
   nonceFactory?: () => string;
   sleep?: SleepLike;
+  getConcurrency?: number;
+  paceMs?: number;
 }
 
 const RATE_LIMIT_RETRY_DELAYS_MS = [500, 1500, 3000] as const;
@@ -103,6 +105,11 @@ export class BitunixClient {
   private readonly now: () => number;
   private readonly nonceFactory: () => string;
   private readonly sleep: SleepLike;
+  private readonly getConcurrency: number;
+  private readonly paceMs: number;
+  private getActive = 0;
+  private getPacing = false;
+  private readonly getWaiters: Array<() => void> = [];
 
   constructor(options: BitunixClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -112,6 +119,40 @@ export class BitunixClient {
     this.now = options.now ?? Date.now;
     this.nonceFactory = options.nonceFactory ?? createNonce;
     this.sleep = options.sleep ?? defaultSleep;
+    this.getConcurrency = Math.max(1, options.getConcurrency ?? 2);
+    this.paceMs = Math.max(0, options.paceMs ?? 200);
+  }
+
+  private wakeGets(count: number): void {
+    for (let i = 0; i < count; i += 1) {
+      const next = this.getWaiters.shift();
+      if (!next) return;
+      next();
+    }
+  }
+
+  private async withGetSlot<T>(work: () => Promise<T>): Promise<T> {
+    while (this.getPacing || this.getActive >= this.getConcurrency) {
+      await new Promise<void>((resolve) => {
+        this.getWaiters.push(resolve);
+      });
+    }
+    this.getActive += 1;
+    try {
+      return await work();
+    } finally {
+      this.getActive -= 1;
+      if (this.getActive === 0) {
+        if (this.paceMs > 0) {
+          this.getPacing = true;
+          await this.sleep(this.paceMs);
+          this.getPacing = false;
+        }
+        this.wakeGets(this.getConcurrency);
+      } else if (!this.getPacing) {
+        this.wakeGets(1);
+      }
+    }
   }
 
   hasCredentials(): boolean {
@@ -378,18 +419,22 @@ export class BitunixClient {
   }
 
   async request<T>(method: "GET" | "POST", path: string, options: RequestOptions = {}): Promise<T> {
-    const retryDelays = method === "GET" ? RATE_LIMIT_RETRY_DELAYS_MS : [];
-    let attempt = 0;
-    while (true) {
-      try {
-        return await this.requestOnce<T>(method, path, options);
-      } catch (error) {
-        const delay = retryDelays[attempt];
-        if (delay === undefined || !isRateLimited(error)) throw error;
-        attempt += 1;
-        await this.sleep(delay);
+    const execute = async (): Promise<T> => {
+      const retryDelays = method === "GET" ? RATE_LIMIT_RETRY_DELAYS_MS : [];
+      let attempt = 0;
+      while (true) {
+        try {
+          return await this.requestOnce<T>(method, path, options);
+        } catch (error) {
+          const delay = retryDelays[attempt];
+          if (delay === undefined || !isRateLimited(error)) throw error;
+          attempt += 1;
+          await this.sleep(delay);
+        }
       }
-    }
+    };
+    if (method === "GET") return this.withGetSlot(execute);
+    return execute();
   }
 
   private async requestOnce<T>(

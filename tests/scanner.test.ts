@@ -68,7 +68,7 @@ describe("market list and scanner", () => {
       }
       return [];
     });
-    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl });
+    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl, paceMs: 0 });
     const rows = await listMarkets(client, { altcoinOnly: true, minQuoteVolume24h: 1_000_000 });
     assert.deepEqual(rows.map((row) => row.symbol), ["SOLUSDT"]);
     assert.equal(rows[0]?.fundingRate8h, 0.0008);
@@ -92,7 +92,7 @@ describe("market list and scanner", () => {
       if (url.pathname.endsWith("/kline")) return candles(80, 120);
       return [];
     });
-    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl });
+    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl, paceMs: 0 });
     const result = await scanFutures(client, DEFAULT_RISK_POLICY, { altcoinOnly: true, topN: 3, minQuoteVolume24h: 0 });
     assert.equal(result.scanned, 1);
     assert.equal(result.longSetups[0]?.symbol, "SOLUSDT");
@@ -121,7 +121,7 @@ describe("market list and scanner", () => {
       if (url.pathname.endsWith("/funding_rate/batch")) return [];
       return [];
     });
-    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl });
+    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl, paceMs: 0 });
 
     const altcoins = await listMarkets(client, { altcoinOnly: true, minQuoteVolume24h: 0 });
     assert.deepEqual(altcoins.map((row) => row.symbol), ["SOLUSDT"]);
@@ -167,7 +167,7 @@ describe("market list and scanner", () => {
       }
       return [];
     });
-    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl });
+    const client = new BitunixClient({ baseUrl: "https://fapi.bitunix.com", fetchImpl, paceMs: 0 });
     const result = await scanFutures(
       client,
       DEFAULT_RISK_POLICY,

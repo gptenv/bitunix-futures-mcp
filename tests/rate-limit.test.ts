@@ -20,6 +20,7 @@ describe("Bitunix GET rate-limit retries", () => {
     const client = new BitunixClient({
       baseUrl: "https://fapi.bitunix.com",
       fetchImpl,
+      paceMs: 0,
       sleep: async (ms) => {
         sleeps.push(ms);
       },
@@ -44,6 +45,7 @@ describe("Bitunix GET rate-limit retries", () => {
     const client = new BitunixClient({
       baseUrl: "https://fapi.bitunix.com",
       fetchImpl,
+      paceMs: 0,
       sleep: async (ms) => {
         sleeps.push(ms);
       },
@@ -73,6 +75,7 @@ describe("Bitunix GET rate-limit retries", () => {
       apiKey: "k",
       apiSecret: "s",
       fetchImpl,
+      paceMs: 0,
       sleep: async (ms) => {
         sleeps.push(ms);
       },

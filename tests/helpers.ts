@@ -153,6 +153,8 @@ export async function createTestEngine(options?: {
     fetchImpl,
     now: () => 1_700_000_000_000,
     nonceFactory: () => "0123456789abcdef0123456789abcdef",
+    paceMs: 0,
+    sleep: async () => undefined,
   });
 
   return {

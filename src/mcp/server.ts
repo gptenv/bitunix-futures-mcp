@@ -1,5 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { AutotradeEngine } from "../autotrade/engine.js";
+import { triggerTypeSchema } from "../autotrade/config.js";
 import type { BitunixClient } from "../bitunix/client.js";
 import { HARD_MAX_LEVERAGE, riskPolicyPatchSchema } from "../policy/schema.js";
 import type { PolicyStore } from "../policy/store.js";
@@ -17,6 +19,7 @@ export interface ServerDeps {
   client: BitunixClient;
   policies: PolicyStore;
   engine: TradingEngine;
+  autotrade: AutotradeEngine;
   secrets?: readonly string[];
 }
 
@@ -198,6 +201,7 @@ export function createMcpServer(deps: ServerDeps): McpServer {
         maxTotalOpenMarginUsdt: z.number().positive().optional(),
         maxDailyLossUsdt: z.number().positive().optional(),
         requireStopLoss: z.boolean().optional(),
+        dailyLossTimezone: z.enum(["America/Toronto", "UTC"]).optional(),
         allowedSymbols: z.array(z.string()).optional(),
         blockedSymbols: z.array(z.string()).optional(),
       },
@@ -335,6 +339,111 @@ export function createMcpServer(deps: ServerDeps): McpServer {
       annotations: destructive,
     },
     async (args) => runTool(() => deps.engine.closePosition(args)),
+  );
+
+  server.registerTool(
+    "bitunix_autotrade_status",
+    {
+      title: "Get autotrade engine status",
+      description:
+        "Read the autonomous engine status, mode, config, active triggers, open-position summary, reserve headroom, session PnL, order-rate counter, and recent event log.",
+      inputSchema: {},
+      annotations: readOnly,
+    },
+    async () => runTool(() => deps.autotrade.status()),
+  );
+
+  server.registerTool(
+    "bitunix_autotrade_configure",
+    {
+      title: "Configure the autotrade engine",
+      description:
+        "Update autonomous scalping config. Does not start the engine. tickIntervalMs must be at least 5000 and maxOrdersPerMinute cannot exceed 12.",
+      inputSchema: {
+        marginPerLegUsdt: z.number().positive().max(25).optional(),
+        leverage: z.number().int().min(1).max(5).optional(),
+        minNetProfitBps: z.number().nonnegative().optional(),
+        slippageBps: z.number().nonnegative().optional(),
+        preferMaker: z.boolean().optional(),
+        tickIntervalMs: z.number().int().min(5000).optional(),
+        maxOrdersPerMinute: z.number().int().min(1).max(12).optional(),
+        symbolCooldownSec: z.number().int().min(0).optional(),
+        maxOpenLegs: z.number().int().min(1).max(8).optional(),
+        hedgeModeEnabled: z.boolean().optional(),
+        autoArmTriggers: z.boolean().optional(),
+        dailyLossTimezone: z.enum(["America/Toronto", "UTC"]).optional(),
+        symbols: z.array(z.string()).optional(),
+        altcoinOnly: z.boolean().optional(),
+        dryRun: z.boolean().optional(),
+      },
+      annotations: writeSafe,
+    },
+    async (args) => runTool(() => deps.autotrade.configure(args)),
+  );
+
+  server.registerTool(
+    "bitunix_autotrade_start",
+    {
+      title: "Start the autotrade loop",
+      description:
+        "Start the non-overlapping autonomous monitoring loop. Live mode requires confirmLive=true. The engine stays STOPPED and dry-run until explicitly armed.",
+      inputSchema: {
+        mode: z.enum(["dry_run", "live"]),
+        confirmLive: z.boolean().optional(),
+      },
+      annotations: destructive,
+    },
+    async (args) => runTool(() => deps.autotrade.start(args)),
+  );
+
+  server.registerTool(
+    "bitunix_autotrade_stop",
+    {
+      title: "Stop the autotrade engine",
+      description:
+        "Emergency kill switch. Stops the autonomous loop, disarms pending triggers, and optionally cancels open orders and/or closes open positions.",
+      inputSchema: {
+        cancelOpenOrders: z.boolean().optional(),
+        closePositions: z.boolean().optional(),
+      },
+      annotations: destructive,
+    },
+    async (args) => runTool(() => deps.autotrade.stop(args)),
+  );
+
+  server.registerTool(
+    "bitunix_autotrade_triggers",
+    {
+      title: "Manage autotrade triggers",
+      description: "List, create, cancel, or clear autonomous event triggers.",
+      inputSchema: {
+        action: z.enum(["list", "create", "cancel", "clear_all"]),
+        id: z.string().optional(),
+        trigger: z
+          .object({
+            type: triggerTypeSchema,
+            threshold: z.number(),
+            symbol: z.string().optional(),
+            side: z.enum(["LONG", "SHORT", "HEDGE"]).optional(),
+            note: z.string().optional(),
+          })
+          .optional(),
+      },
+      annotations: writeSafe,
+    },
+    async (args) => runTool(() => deps.autotrade.manageTriggers(args)),
+  );
+
+  server.registerTool(
+    "bitunix_autotrade_tick",
+    {
+      title: "Run one autotrade cycle",
+      description:
+        "Run one analyze, self-trigger, evaluate, and plan/execute cycle. Safe in dry_run; live execution requires the engine to have been started in live mode.",
+      inputSchema: {},
+      annotations: destructive,
+    },
+    async () => runTool(() => deps.autotrade.tick()),
   );
 
   return server;

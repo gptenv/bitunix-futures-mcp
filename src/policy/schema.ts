@@ -16,6 +16,7 @@ export const riskPolicySchema = z.object({
   maxMarginPerTradeUsdt: z.number().positive().default(100),
   maxTotalOpenMarginUsdt: z.number().positive().default(280),
   maxDailyLossUsdt: z.number().positive().default(25),
+  dailyLossTimezone: z.enum(["America/Toronto", "UTC"]).default("America/Toronto"),
   requireStopLoss: z.boolean().default(true),
   allowedSymbols: z.array(z.string().min(1)).optional(),
   blockedSymbols: z.array(z.string().min(1)).optional(),
