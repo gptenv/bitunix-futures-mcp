@@ -1,8 +1,12 @@
 import {
   AUTOTRADE_HARD_MAX_LEVERAGE,
-  AUTOTRADE_MIN_RESERVE_USDT,
   type AutotradeConfig,
 } from "../autotrade/config.js";
+import {
+  computeReserveFloor,
+  type ReserveFloorInput,
+  type ReservePositionInput,
+} from "../autotrade/scaling.js";
 import type { RiskPolicy } from "../policy/schema.js";
 
 export interface AutotradeGuardInput {
@@ -18,6 +22,10 @@ export interface AutotradeGuardInput {
   side: "LONG" | "SHORT";
   ordersInLastMinute: number;
   symbolCoolingDown: boolean;
+  equityUsdt?: number;
+  openMarginUsdt?: number;
+  positions?: ReservePositionInput[];
+  effectiveReserveFloorUsdt?: number;
 }
 
 export interface AutotradeGuardResult {
@@ -27,8 +35,15 @@ export interface AutotradeGuardResult {
   maxStopDistanceBps: number;
 }
 
-export function autotradeReserveFloor(policy: RiskPolicy): number {
-  return Math.max(AUTOTRADE_MIN_RESERVE_USDT, policy.minUnallocatedReserveUsdt);
+export function autotradeReserveFloor(
+  policy: RiskPolicy,
+  context?: Omit<ReserveFloorInput, "userReserveFloorUsdt">,
+): number {
+  if (!context) return Math.max(0, policy.minUnallocatedReserveUsdt);
+  return computeReserveFloor({
+    ...context,
+    userReserveFloorUsdt: policy.minUnallocatedReserveUsdt,
+  }).effectiveReserveFloorUsdt;
 }
 
 export function maxStopDistanceBps(leverage: number): number {
@@ -43,7 +58,17 @@ export function stopDistanceBps(entryPrice: number, slPrice: number): number {
 
 export function evaluateAutotradeEntry(input: AutotradeGuardInput): AutotradeGuardResult {
   const reasons: string[] = [];
-  const reserveFloorUsdt = autotradeReserveFloor(input.policy);
+  const reserveFloorUsdt =
+    input.effectiveReserveFloorUsdt ??
+    autotradeReserveFloor(input.policy, {
+      equityUsdt: input.equityUsdt ?? input.availableUsdt,
+      availableUsdt: input.availableUsdt,
+      openMarginUsdt: input.openMarginUsdt ?? 0,
+      leverage: input.leverage,
+      slBps: stopDistanceBps(input.entryPrice, input.slPrice),
+      slippageBps: input.config.slippageBps,
+      positions: input.positions ?? [],
+    });
   const leverageCap = Math.min(input.policy.maxLeverage, AUTOTRADE_HARD_MAX_LEVERAGE);
   const maxSlBps = maxStopDistanceBps(input.leverage);
 

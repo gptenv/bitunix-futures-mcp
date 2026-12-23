@@ -3,15 +3,20 @@ import type { PendingPosition } from "../bitunix/types.js";
 import type { PolicyStore } from "../policy/store.js";
 import { TradingEngine } from "../trading/engine.js";
 import { toNumber } from "../util/numbers.js";
-import { evaluateAutotradeEntry, autotradeReserveFloor } from "../risk/guardrails.js";
+import { evaluateAutotradeEntry } from "../risk/guardrails.js";
 import { analyzeMarkets, type AnalyzedMarket } from "./analyzer.js";
 import {
-  AUTOTRADE_HARD_MAX_LEVERAGE,
   type AutotradeConfig,
   type AutotradeConfigPatch,
   type AutotradeEvent,
   type AutotradeTrigger,
 } from "./config.js";
+import {
+  applyScalingToConfig,
+  computeScaling,
+  positionsFromPending,
+  type ScalingSnapshot,
+} from "./scaling.js";
 import type { AutotradeStore } from "./store.js";
 import { buildLeg, planStrategy, type StrategyPlan } from "./strategy.js";
 import { armTriggersFromAnalysis, triggerFired } from "./triggers.js";
@@ -43,6 +48,7 @@ export interface TickTrace {
   plan: StrategyPlan;
   actions: Array<Record<string, unknown>>;
   skipped: string[];
+  scaling: ScalingSnapshot;
 }
 
 function eventId(nowMs: number): string {
@@ -86,12 +92,28 @@ export class AutotradeEngine {
     let reserveHeadroom: number | undefined;
     let realized = 0;
     let unrealized = 0;
+    let scaling = computeScaling({
+      policy,
+      config,
+      equityUsdt: 0,
+      availableUsdt: 0,
+      openMarginUsdt: 0,
+      positions: [],
+    });
     if (this.deps.client.hasCredentials()) {
       try {
         const snapshot = await this.deps.engine.getPositionsSnapshot();
         positions = Array.isArray(snapshot.positions) ? snapshot.positions : [];
         const risk = await this.deps.engine.accountRiskSnapshot(policy);
-        reserveHeadroom = risk.availableUsdt - autotradeReserveFloor(policy);
+        scaling = computeScaling({
+          policy,
+          config,
+          equityUsdt: risk.equityUsdt,
+          availableUsdt: risk.availableUsdt,
+          openMarginUsdt: risk.openMarginUsdt,
+          positions: positionsFromPending(risk.positions),
+        });
+        reserveHeadroom = scaling.reserveHeadroomUsdt;
         realized = risk.realizedPnlUsdt;
         unrealized = risk.unrealizedPnlUsdt;
       } catch {
@@ -102,6 +124,7 @@ export class AutotradeEngine {
       engineStatus: config.engineStatus,
       mode: config.dryRun ? "dry_run" : "live",
       config,
+      scaling,
       activeTriggers: triggers,
       openPositions: positions,
       reserveHeadroomUsdt: reserveHeadroom,
@@ -125,17 +148,24 @@ export class AutotradeEngine {
     };
   }
 
-  async configure(patch: AutotradeConfigPatch): Promise<AutotradeConfig> {
+  async configure(
+    patch: AutotradeConfigPatch & { minUnallocatedReserveUsdt?: number },
+  ): Promise<AutotradeConfig & { minUnallocatedReserveUsdt: number }> {
     await this.bootstrapSafeState();
     if (patch.dryRun === false) {
       throw new Error("Live autotrade can only be armed with bitunix_autotrade_start and confirmLive=true");
     }
-    const next = await this.deps.store.updateConfig(patch);
+    const { minUnallocatedReserveUsdt, ...configPatch } = patch;
+    const next = await this.deps.store.updateConfig(configPatch);
     if (patch.dailyLossTimezone) {
       await this.deps.policies.update({ dailyLossTimezone: patch.dailyLossTimezone });
     }
+    if (minUnallocatedReserveUsdt !== undefined) {
+      await this.deps.policies.update({ minUnallocatedReserveUsdt });
+    }
+    const policy = await this.deps.policies.load();
     await this.log("configure", "Autotrade config updated", { patch });
-    return next;
+    return { ...next, minUnallocatedReserveUsdt: policy.minUnallocatedReserveUsdt };
   }
 
   async start(input: { mode: "dry_run" | "live"; confirmLive?: boolean }): Promise<Record<string, unknown>> {
@@ -149,7 +179,17 @@ export class AutotradeEngine {
     if (!dryRun) {
       await this.deps.policies.update({ dryRun: false, preauthorizedTrading: true, preferredMarginMode: "ISOLATED" });
     }
-    this.armLoop(running.tickIntervalMs);
+    const policy = await this.deps.policies.load();
+    const risk = await this.deps.engine.accountRiskSnapshot(policy);
+    const scaling = computeScaling({
+      policy,
+      config: running,
+      equityUsdt: risk.equityUsdt,
+      availableUsdt: Number.isFinite(risk.availableUsdt) ? risk.availableUsdt : 0,
+      openMarginUsdt: risk.openMarginUsdt,
+      positions: positionsFromPending(risk.positions),
+    });
+    this.armLoop(scaling.tickIntervalMs);
     await this.log("start", `Autotrade started in ${dryRun ? "dry_run" : "live"} mode`);
     return { engineStatus: running.engineStatus, mode: dryRun ? "dry_run" : "live", config: running };
   }
@@ -241,6 +281,14 @@ export class AutotradeEngine {
         plan: { kind: "NONE", legs: [], reasons: ["Tick already in progress"] },
         actions: [],
         skipped: ["non-overlapping tick guard"],
+        scaling: computeScaling({
+          policy: await this.deps.policies.load(),
+          config: await this.deps.store.loadConfig(),
+          equityUsdt: 0,
+          availableUsdt: 0,
+          openMarginUsdt: 0,
+          positions: [],
+        }),
       };
     }
     this.ticking = true;
@@ -298,19 +346,34 @@ export class AutotradeEngine {
   }
 
   private async runTickInner(): Promise<TickTrace> {
-    const config = await this.bootstrapSafeState();
+    const storedConfig = await this.bootstrapSafeState();
     const policy = await this.deps.policies.load();
-    const leverage = Math.min(config.leverage, policy.maxLeverage, AUTOTRADE_HARD_MAX_LEVERAGE);
-    const analysis = await analyzeMarkets(this.deps.client, config);
-    const positions = this.deps.client.hasCredentials() ? await this.safePositions() : [];
     const risk = await this.deps.engine.accountRiskSnapshot(policy);
-    const reserveFloor = autotradeReserveFloor(policy);
-    const reserveHeadroom = risk.availableUsdt - reserveFloor;
+    const positions = risk.positions.length > 0 ? risk.positions : this.deps.client.hasCredentials() ? await this.safePositions() : [];
+    const scaling = computeScaling({
+      policy,
+      config: storedConfig,
+      equityUsdt: risk.equityUsdt,
+      availableUsdt: Number.isFinite(risk.availableUsdt) ? risk.availableUsdt : 0,
+      openMarginUsdt: risk.openMarginUsdt,
+      positions: positionsFromPending(positions),
+    });
+    const config = applyScalingToConfig(storedConfig, scaling);
+    const leverage = scaling.leverage;
+    const analysis = await analyzeMarkets(this.deps.client, config, scaling, policy.maxMarginPerTradeUsdt);
+    const reserveHeadroom = scaling.reserveHeadroomUsdt;
     const nowMs = this.now();
 
     let triggers = await this.deps.store.listTriggers();
     if (config.autoArmTriggers) {
-      const armed = armTriggersFromAnalysis(analysis.markets, positions, config, reserveHeadroom, nowMs);
+      const armed = armTriggersFromAnalysis(
+        analysis.markets,
+        positions,
+        config,
+        reserveHeadroom,
+        nowMs,
+        scaling.effectiveReserveFloorUsdt,
+      );
       const manual = triggers.filter((trigger) => trigger.id.startsWith("manual:") && trigger.status === "ACTIVE");
       triggers = [...manual, ...armed];
       await this.deps.store.replaceTriggers(triggers);
@@ -325,7 +388,10 @@ export class AutotradeEngine {
       }
     }
 
-    let plan = planStrategy(analysis.markets, config, leverage);
+    let plan = planStrategy(analysis.markets, config, leverage, scaling, {
+      maxMarginPerTradeUsdt: policy.maxMarginPerTradeUsdt,
+      openSymbols: positions.map((position) => position.symbol),
+    });
     if (plan.kind === "NONE") {
       const entry = fired.find(
         (trigger) =>
@@ -355,7 +421,7 @@ export class AutotradeEngine {
     if (fired.some((trigger) => trigger.type === "RESERVE_FLOOR_BREACH")) {
       skipped.push("Reserve floor breach: new entries blocked");
     } else if (plan.kind !== "NONE") {
-      const result = await this.executePlan(plan, config, policy, positions.length, dryRun, leverage);
+      const result = await this.executePlan(plan, config, policy, positions.length, dryRun, leverage, scaling);
       actions.push(...result.actions);
       skipped.push(...result.skipped);
     }
@@ -395,6 +461,7 @@ export class AutotradeEngine {
             positions.length + actions.length,
             dryRun,
             leverage,
+            scaling,
           );
           actions.push(...result.actions);
           skipped.push(...result.skipped);
@@ -413,6 +480,7 @@ export class AutotradeEngine {
       plan,
       actions,
       skipped,
+      scaling,
     };
     await this.log("tick", `Tick planned ${plan.kind}`, { fired: fired.length, dryRun });
     return trace;
@@ -425,6 +493,7 @@ export class AutotradeEngine {
     openLegs: number,
     dryRun: boolean,
     leverage: number,
+    scaling: ScalingSnapshot,
   ): Promise<{ actions: Array<Record<string, unknown>>; skipped: string[] }> {
     const actions: Array<Record<string, unknown>> = [];
     const skipped: string[] = [];
@@ -445,6 +514,10 @@ export class AutotradeEngine {
         side: leg.side,
         ordersInLastMinute: this.ordersInLastMinute(),
         symbolCoolingDown: this.isCoolingDown(leg.symbol, config.symbolCooldownSec),
+        equityUsdt: risk.equityUsdt,
+        openMarginUsdt: risk.openMarginUsdt,
+        positions: positionsFromPending(risk.positions),
+        effectiveReserveFloorUsdt: scaling.effectiveReserveFloorUsdt,
       });
       if (!guard.ok) {
         skipped.push(...guard.reasons);
@@ -523,18 +596,29 @@ export class AutotradeEngine {
 
   private armLoop(intervalMs: number): void {
     this.clearLoop();
-    const schedule = () => {
+    const schedule = (nextIntervalMs: number) => {
       this.loopTimer = setTimeout(() => {
         void this.tick()
           .catch(() => undefined)
           .finally(() => {
-            void this.deps.store.loadConfig().then((config) => {
-              if (config.engineStatus === "RUNNING") schedule();
+            void this.deps.store.loadConfig().then(async (config) => {
+              if (config.engineStatus !== "RUNNING") return;
+              const policy = await this.deps.policies.load();
+              const risk = await this.deps.engine.accountRiskSnapshot(policy);
+              const scaling = computeScaling({
+                policy,
+                config,
+                equityUsdt: risk.equityUsdt,
+                availableUsdt: Number.isFinite(risk.availableUsdt) ? risk.availableUsdt : 0,
+                openMarginUsdt: risk.openMarginUsdt,
+                positions: positionsFromPending(risk.positions),
+              });
+              schedule(scaling.tickIntervalMs);
             });
           });
-      }, intervalMs);
+      }, nextIntervalMs);
     };
-    schedule();
+    schedule(intervalMs);
   }
 
   stopLoop(): void {

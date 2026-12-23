@@ -29,6 +29,7 @@ export interface OpenOrderGuardInput {
   slPrice?: number;
   entryPrice: number;
   positionSide: PositionSide;
+  effectiveReserveFloorUsdt?: number;
 }
 
 function push(checks: RiskCheck[], name: string, ok: boolean, detail: string): void {
@@ -170,11 +171,12 @@ export function evaluateOpenRisk(input: OpenOrderGuardInput): GuardResult {
   );
 
   const freeAfter = input.availableUsdt - input.marginRequiredUsdt;
+  const reserveFloorUsdt = input.effectiveReserveFloorUsdt ?? input.policy.minUnallocatedReserveUsdt;
   push(
     checks,
     "minUnallocatedReserveUsdt",
-    freeAfter + 1e-9 >= input.policy.minUnallocatedReserveUsdt,
-    `Free USDT after trade ${freeAfter.toFixed(4)} vs reserve floor ${input.policy.minUnallocatedReserveUsdt}`,
+    freeAfter + 1e-9 >= reserveFloorUsdt,
+    `Free USDT after trade ${freeAfter.toFixed(4)} vs reserve floor ${reserveFloorUsdt}`,
   );
 
   const dailyLoss = input.dailyPnlUsdt < 0 ? -input.dailyPnlUsdt : 0;
@@ -194,6 +196,7 @@ export function evaluateHedgePairMargin(input: {
   shortMarginUsdt: number;
   availableUsdt: number;
   openMarginUsdt: number;
+  effectiveReserveFloorUsdt?: number;
 }): GuardResult {
   const checks: RiskCheck[] = [];
   const combined = input.longMarginUsdt + input.shortMarginUsdt;
@@ -215,11 +218,12 @@ export function evaluateHedgePairMargin(input: {
   );
 
   const freeAfter = input.availableUsdt - combined;
+  const reserveFloorUsdt = input.effectiveReserveFloorUsdt ?? input.policy.minUnallocatedReserveUsdt;
   push(
     checks,
     "minUnallocatedReserveUsdt",
-    freeAfter + 1e-9 >= input.policy.minUnallocatedReserveUsdt,
-    `Free USDT after hedge pair ${freeAfter.toFixed(4)} vs reserve floor ${input.policy.minUnallocatedReserveUsdt}`,
+    freeAfter + 1e-9 >= reserveFloorUsdt,
+    `Free USDT after hedge pair ${freeAfter.toFixed(4)} vs reserve floor ${reserveFloorUsdt}`,
   );
 
   return finalize(checks);

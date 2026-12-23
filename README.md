@@ -17,7 +17,7 @@ A thin local stdio entrypoint is also included for development (`node dist/index
 | `maxLeverage` | `5` | Hard ceiling `10`. Requests above the policy max are rejected. |
 | `preferredMarginMode` | `ISOLATED` | Mapped to Bitunix `ISOLATION` on the wire. |
 | `positionMode` | `HEDGE` | Supports simultaneous long and short inventory. |
-| `minUnallocatedReserveUsdt` | `100` | Opening orders are refused if post-trade free USDT would fall below this floor. |
+| `minUnallocatedReserveUsdt` | `100` | User-definable reserve floor (`>= 0`). `0` selects the automatic hard minimum. Effective floor is `max(user floor, hard minimum)` and is enforced for manual and autonomous opens. |
 | `maxMarginPerTradeUsdt` | `100` | Per-order initial-margin cap. |
 | `maxTotalOpenMarginUsdt` | `280` | Account-level open-margin cap. |
 | `maxDailyLossUsdt` | `25` | Blocks new opens after the trading-day realized + unrealized loss reaches this amount. The day boundary uses `dailyLossTimezone` (`America/Toronto` by default, or `UTC`). Closes, reduce-only orders, and cancels stay allowed. |

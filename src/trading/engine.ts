@@ -24,6 +24,9 @@ import {
 } from "../policy/schema.js";
 import type { PolicyStore } from "../policy/store.js";
 import { startOfZonedDayMs, toNumber } from "../util/numbers.js";
+import { autotradeReserveFloor, maxStopDistanceBps } from "../risk/guardrails.js";
+import { positionsFromPending } from "../autotrade/scaling.js";
+import { DEFAULT_AUTOTRADE_CONFIG } from "../autotrade/config.js";
 import { assertMaxTradeVolume, assertMinTradeVolume, PrecisionError, roundDecimal } from "./precision.js";
 
 
@@ -319,6 +322,7 @@ export class TradingEngine {
       shortMarginUsdt: shortOrder.marginRequiredUsdt,
       availableUsdt: snapshot.availableUsdt,
       openMarginUsdt: snapshot.openMarginUsdt,
+      effectiveReserveFloorUsdt: snapshot.effectiveReserveFloorUsdt,
     });
 
     const checks = [...longOrder.risk.checks, ...shortOrder.risk.checks, ...hedgeMargin.checks];
@@ -661,6 +665,7 @@ export class TradingEngine {
       slPrice: slPrice !== undefined ? toNumber(slPrice) : undefined,
       entryPrice,
       positionSide,
+      effectiveReserveFloorUsdt: snapshot.effectiveReserveFloorUsdt,
     });
 
     if (input.tradeSide === "OPEN" && tpPrice !== undefined) {
@@ -791,6 +796,9 @@ export class TradingEngine {
     dailyPnlUsdt: number;
     unrealizedPnlUsdt: number;
     realizedPnlUsdt: number;
+    equityUsdt: number;
+    effectiveReserveFloorUsdt: number;
+    positions: Awaited<ReturnType<BitunixClient["getPendingPositions"]>>;
   }> {
     const resolved = policy ?? (await this.policies.load());
     if (!this.client.hasCredentials()) {
@@ -800,6 +808,9 @@ export class TradingEngine {
         dailyPnlUsdt: 0,
         unrealizedPnlUsdt: 0,
         realizedPnlUsdt: 0,
+        equityUsdt: 0,
+        effectiveReserveFloorUsdt: Math.max(0, resolved.minUnallocatedReserveUsdt),
+        positions: [],
       };
     }
     const [account, positions, history] = await Promise.all([
@@ -813,16 +824,32 @@ export class TradingEngine {
     const realized = history.orderList.reduce((sum, order) => sum + toNumber(order.realizedPNL), 0);
     const unrealized = positions.reduce((sum, position) => sum + toNumber(position.unrealizedPNL), 0);
     const available = toNumber(account.available);
+    const frozen = toNumber(account.frozen);
+    const margin = toNumber(account.margin);
     const crossUnrealizedPNL = toNumber(account.crossUnrealizedPNL);
+    const accountUnrealized = crossUnrealizedPNL + toNumber(account.isolationUnrealizedPNL);
     const effectiveAvailableUsdt = Math.max(0, available + Math.min(0, crossUnrealizedPNL));
+    const equityUsdt = available + frozen + margin + accountUnrealized;
+    const openMarginUsdt =
+      margin || positions.reduce((sum, position) => sum + toNumber(position.margin), 0);
+    const effectiveReserveFloorUsdt = autotradeReserveFloor(resolved, {
+      equityUsdt,
+      availableUsdt: effectiveAvailableUsdt,
+      openMarginUsdt,
+      leverage: Math.min(resolved.maxLeverage, 5),
+      slBps: maxStopDistanceBps(Math.min(resolved.maxLeverage, 5)),
+      slippageBps: DEFAULT_AUTOTRADE_CONFIG.slippageBps,
+      positions: positionsFromPending(positions),
+    });
     return {
       availableUsdt: effectiveAvailableUsdt,
-      openMarginUsdt:
-        toNumber(account.margin) ||
-        positions.reduce((sum, position) => sum + toNumber(position.margin), 0),
+      openMarginUsdt,
       dailyPnlUsdt: realized + unrealized,
       unrealizedPnlUsdt: unrealized,
       realizedPnlUsdt: realized,
+      equityUsdt,
+      effectiveReserveFloorUsdt,
+      positions,
     };
   }
 }

@@ -189,7 +189,7 @@ export function createMcpServer(deps: ServerDeps): McpServer {
     {
       title: "Update Bitunix risk policy",
       description:
-        "Patch and persist the risk policy. dryRun defaults to true. Live automated trading also requires preauthorizedTrading=true. maxLeverage cannot exceed the hard ceiling of 10.",
+        "Patch and persist the risk policy. dryRun defaults to true. Live automated trading also requires preauthorizedTrading=true. maxLeverage cannot exceed the hard ceiling of 10. minUnallocatedReserveUsdt may be any value >= 0; 0 uses the automatic hard minimum floor.",
       inputSchema: {
         dryRun: z.boolean().optional(),
         preauthorizedTrading: z.boolean().optional(),
@@ -346,7 +346,7 @@ export function createMcpServer(deps: ServerDeps): McpServer {
     {
       title: "Get autotrade engine status",
       description:
-        "Read the autonomous engine status, mode, config, active triggers, open-position summary, reserve headroom, session PnL, order-rate counter, and recent event log.",
+        "Read the autonomous engine status, mode, config, scaling snapshot, active triggers, open-position summary, reserve headroom, session PnL, order-rate counter, and recent event log.",
       inputSchema: {},
       annotations: readOnly,
     },
@@ -358,7 +358,7 @@ export function createMcpServer(deps: ServerDeps): McpServer {
     {
       title: "Configure the autotrade engine",
       description:
-        "Update autonomous scalping config. Does not start the engine. tickIntervalMs must be at least 5000 and maxOrdersPerMinute cannot exceed 12.",
+        "Update autonomous scalping config. Does not start the engine. tickIntervalMs must be at least 5000 and maxOrdersPerMinute cannot exceed 12. minUnallocatedReserveUsdt syncs with the persisted risk policy; 0 selects the automatic hard minimum floor.",
       inputSchema: {
         marginPerLegUsdt: z.number().positive().max(25).optional(),
         leverage: z.number().int().min(1).max(5).optional(),
@@ -375,6 +375,8 @@ export function createMcpServer(deps: ServerDeps): McpServer {
         symbols: z.array(z.string()).optional(),
         altcoinOnly: z.boolean().optional(),
         dryRun: z.boolean().optional(),
+        dynamicScaling: z.boolean().optional(),
+        minUnallocatedReserveUsdt: z.number().nonnegative().optional(),
       },
       annotations: writeSafe,
     },

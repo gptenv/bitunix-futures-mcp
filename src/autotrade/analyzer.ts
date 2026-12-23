@@ -3,6 +3,7 @@ import { analyzeBook, trendBias, trendSnapshot, vwap, last24hKlines } from "../s
 import { listMarkets, type MarketRow } from "../scanner/scan.js";
 import { toNumber } from "../util/numbers.js";
 import type { AutotradeConfig } from "./config.js";
+import { marketFitsCapital, type ScalingSnapshot } from "./scaling.js";
 
 export interface AnalyzedMarket {
   symbol: string;
@@ -27,10 +28,13 @@ export interface AnalyzedMarket {
 
 const MAX_SCALP_SPREAD_BPS = 8;
 const ANALYZE_LIMIT = 6;
+const LARGE_ANALYZE_LIMIT = 8;
 
 export async function analyzeMarkets(
   client: BitunixClient,
   config: AutotradeConfig,
+  scaling?: ScalingSnapshot,
+  maxMarginPerTradeUsdt = 100,
 ): Promise<{ universe: number; markets: AnalyzedMarket[] }> {
   const listed = await listMarkets(client, {
     altcoinOnly: config.altcoinOnly,
@@ -41,12 +45,29 @@ export async function analyzeMarkets(
   const universe = listed.filter(
     (row) => row.status === "OPEN" && row.apiSupported !== false && row.markPrice > 0,
   );
-  const candidates = universe.slice(0, ANALYZE_LIMIT);
+  const limit = scaling?.tier === "LARGE" ? LARGE_ANALYZE_LIMIT : ANALYZE_LIMIT;
+  const candidates = universe.slice(0, limit);
   const markets: AnalyzedMarket[] = [];
 
   for (const market of candidates) {
     const analyzed = await analyzeOne(client, market);
-    if (analyzed) markets.push(analyzed);
+    if (!analyzed) continue;
+    if (
+      scaling &&
+      !analyzed.rejectReason &&
+      !marketFitsCapital({
+        market: analyzed,
+        leverage: scaling.leverage,
+        deployableUsdt: scaling.deployableUsdt,
+        maxMarginPerTradeUsdt,
+      })
+    ) {
+      analyzed.rejectReason = `minTradeVolume margin does not fit deployable ${scaling.deployableUsdt.toFixed(2)} USDT`;
+      analyzed.longScore = 0;
+      analyzed.shortScore = 0;
+      analyzed.hedgeScore = 0;
+    }
+    markets.push(analyzed);
   }
 
   return { universe: universe.length, markets };

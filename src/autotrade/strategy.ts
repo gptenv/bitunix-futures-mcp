@@ -5,6 +5,12 @@ import type { AutotradeConfig } from "./config.js";
 import { feePlan, stopLossPrice, takeProfitPrice, type FeePlan } from "./fees.js";
 import type { AnalyzedMarket } from "./analyzer.js";
 import { maxStopDistanceBps } from "../risk/guardrails.js";
+import {
+  expectedNetProfitUsdt,
+  marketFitsCapital,
+  minExchangeMarginUsdt,
+  type ScalingSnapshot,
+} from "./scaling.js";
 
 export interface SizedLeg {
   symbol: string;
@@ -149,48 +155,114 @@ function protectiveStopLoss(
   return roundPrice(price, precision);
 }
 
+function legFitsAndProfitable(
+  market: AnalyzedMarket,
+  side: "LONG" | "SHORT",
+  config: AutotradeConfig,
+  leverage: number,
+  scaling?: ScalingSnapshot,
+  maxMarginPerTradeUsdt = 100,
+): SizedLeg | undefined {
+  const sizedConfig =
+    scaling?.tier === "MICRO"
+      ? { ...config, marginPerLegUsdt: Math.max(minExchangeMarginUsdt(market, leverage), 0.0001) }
+      : config;
+  if (
+    scaling &&
+    !marketFitsCapital({
+      market,
+      leverage,
+      deployableUsdt: scaling.deployableUsdt,
+      maxMarginPerTradeUsdt,
+    })
+  ) {
+    return undefined;
+  }
+  const leg = buildLeg({ market, side, config: sizedConfig, leverage });
+  if (scaling && leg.marginUsdt > scaling.deployableUsdt + 1e-9) return undefined;
+  if (leg.marginUsdt > maxMarginPerTradeUsdt + 1e-9) return undefined;
+  const net = expectedNetProfitUsdt({
+    qty: toNumber(leg.qty),
+    price: leg.entryPrice,
+    tpBps: leg.tpBps,
+    config,
+  });
+  if (!(net > 0)) return undefined;
+  return leg;
+}
+
 export function planStrategy(
   markets: AnalyzedMarket[],
   config: AutotradeConfig,
   leverage: number,
+  scaling?: ScalingSnapshot,
+  options?: { maxMarginPerTradeUsdt?: number; openSymbols?: string[] },
 ): StrategyPlan {
-  const ranked = [...markets].sort(
-    (a, b) => Math.max(b.longScore, b.shortScore, b.hedgeScore) - Math.max(a.longScore, a.shortScore, a.hedgeScore),
-  );
-  const best = ranked[0];
-  if (!best || best.rejectReason) {
-    return { kind: "NONE", legs: [], reasons: [best?.rejectReason ?? "No qualifying scalp setup"] };
+  const minScore = scaling?.minSignalScore ?? 14;
+  const maxMargin = options?.maxMarginPerTradeUsdt ?? 100;
+  const openSymbols = new Set((options?.openSymbols ?? []).map((symbol) => symbol.toUpperCase()));
+  const ranked = [...markets]
+    .filter((market) => !market.rejectReason)
+    .filter((market) => {
+      if (!scaling || scaling.tier !== "LARGE") return true;
+      return !openSymbols.has(market.symbol.toUpperCase());
+    })
+    .sort(
+      (a, b) => Math.max(b.longScore, b.shortScore, b.hedgeScore) - Math.max(a.longScore, a.shortScore, a.hedgeScore),
+    );
+
+  for (const best of ranked) {
+    if (
+      config.hedgeModeEnabled &&
+      best.hedgeScore >= Math.max(12, minScore - 2) &&
+      best.hedgeScore >= best.longScore &&
+      best.hedgeScore >= best.shortScore
+    ) {
+      const longLeg = legFitsAndProfitable(best, "LONG", config, leverage, scaling, maxMargin);
+      const shortLeg = legFitsAndProfitable(best, "SHORT", config, leverage, scaling, maxMargin);
+      if (
+        longLeg &&
+        shortLeg &&
+        (!scaling || longLeg.marginUsdt + shortLeg.marginUsdt <= scaling.deployableUsdt + 1e-9)
+      ) {
+        return {
+          kind: "HEDGE",
+          symbol: best.symbol,
+          legs: [longLeg, shortLeg],
+          reasons: [`Balanced hedge on ${best.symbol}: two-sided book and muted directional scores`],
+        };
+      }
+    }
+
+    if (best.longScore >= minScore && best.longScore > best.shortScore) {
+      const leg = legFitsAndProfitable(best, "LONG", config, leverage, scaling, maxMargin);
+      if (leg) {
+        return {
+          kind: "LONG",
+          symbol: best.symbol,
+          legs: [leg],
+          reasons: [`Long scalp on ${best.symbol}: EMA/VWAP/imbalance alignment`],
+        };
+      }
+    }
+
+    if (best.shortScore >= minScore && best.shortScore > best.longScore) {
+      const leg = legFitsAndProfitable(best, "SHORT", config, leverage, scaling, maxMargin);
+      if (leg) {
+        return {
+          kind: "SHORT",
+          symbol: best.symbol,
+          legs: [leg],
+          reasons: [`Short scalp on ${best.symbol}: EMA/VWAP/imbalance alignment`],
+        };
+      }
+    }
   }
 
-  if (config.hedgeModeEnabled && best.hedgeScore >= 12 && best.hedgeScore >= best.longScore && best.hedgeScore >= best.shortScore) {
-    return {
-      kind: "HEDGE",
-      symbol: best.symbol,
-      legs: [
-        buildLeg({ market: best, side: "LONG", config, leverage }),
-        buildLeg({ market: best, side: "SHORT", config, leverage }),
-      ],
-      reasons: [`Balanced hedge on ${best.symbol}: two-sided book and muted directional scores`],
-    };
-  }
-
-  if (best.longScore >= 14 && best.longScore > best.shortScore) {
-    return {
-      kind: "LONG",
-      symbol: best.symbol,
-      legs: [buildLeg({ market: best, side: "LONG", config, leverage })],
-      reasons: [`Long scalp on ${best.symbol}: EMA/VWAP/imbalance alignment`],
-    };
-  }
-
-  if (best.shortScore >= 14 && best.shortScore > best.longScore) {
-    return {
-      kind: "SHORT",
-      symbol: best.symbol,
-      legs: [buildLeg({ market: best, side: "SHORT", config, leverage })],
-      reasons: [`Short scalp on ${best.symbol}: EMA/VWAP/imbalance alignment`],
-    };
-  }
-
-  return { kind: "NONE", legs: [], reasons: ["No setup cleared the fee-aware scalp threshold"] };
+  const skipped = markets.find((market) => market.rejectReason)?.rejectReason;
+  return {
+    kind: "NONE",
+    legs: [],
+    reasons: [skipped ?? "No setup cleared the fee-aware scalp threshold or capital-fit filter"],
+  };
 }

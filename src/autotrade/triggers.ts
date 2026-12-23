@@ -13,6 +13,7 @@ export function armTriggersFromAnalysis(
   config: AutotradeConfig,
   reserveHeadroomUsdt: number,
   nowMs: number,
+  reserveFloorUsdt = 0,
 ): AutotradeTrigger[] {
   if (!config.autoArmTriggers) return [];
   const armed: AutotradeTrigger[] = [];
@@ -107,10 +108,10 @@ export function armTriggersFromAnalysis(
   }
 
   armed.push({
-    id: triggerId("RESERVE_FLOOR_BREACH", undefined, 100),
+    id: triggerId("RESERVE_FLOOR_BREACH", undefined, reserveFloorUsdt),
     type: "RESERVE_FLOOR_BREACH",
     status: "ACTIVE",
-    threshold: 100,
+    threshold: reserveFloorUsdt,
     note: `Reserve headroom is ${reserveHeadroomUsdt.toFixed(2)} USDT`,
     createdAt: nowMs,
   });

@@ -1,7 +1,6 @@
 import { z } from "zod";
 
 export const AUTOTRADE_HARD_MAX_LEVERAGE = 5;
-export const AUTOTRADE_MIN_RESERVE_USDT = 100;
 export const MAKER_FEE_BPS = 2;
 export const TAKER_FEE_BPS = 6;
 
@@ -22,6 +21,7 @@ export const autotradeConfigSchema = z.object({
   dailyLossTimezone: z.enum(["America/Toronto", "UTC"]).default("America/Toronto"),
   symbols: z.array(z.string().min(1)).default([]),
   altcoinOnly: z.boolean().default(true),
+  dynamicScaling: z.boolean().default(true),
 });
 
 export type AutotradeConfig = z.infer<typeof autotradeConfigSchema>;
