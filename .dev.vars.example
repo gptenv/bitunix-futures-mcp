@@ -1,0 +1,5 @@
+# Copy to .dev.vars for local `wrangler dev`. Never commit real values.
+BITUNIX_API_KEY=your-bitunix-api-key
+BITUNIX_API_SECRET=your-bitunix-api-secret
+MCP_AUTH_TOKEN=replace-with-a-long-random-token
+BITUNIX_BASE_URL=https://fapi.bitunix.com

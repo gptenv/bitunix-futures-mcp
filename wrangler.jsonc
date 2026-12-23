@@ -1,0 +1,26 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "bitunix-futures-mcp",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "BITUNIX_BASE_URL": "https://fapi.bitunix.com"
+  },
+  "secrets": {
+    "required": ["BITUNIX_API_KEY", "BITUNIX_API_SECRET", "MCP_AUTH_TOKEN"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "POLICY_KV",
+      "id": "replace_with_your_policy_kv_namespace_id"
+    }
+  ]
+}
