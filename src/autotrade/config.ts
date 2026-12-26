@@ -28,15 +28,64 @@ export const autotradeConfigSchema = z.object({
   extraScalpMaxPositions: z.number().int().min(0).max(8).default(0),
   extraScalpMarginPerOrderUsdt: z.number().nonnegative().default(0),
   extraScalpMaxLeverage: z.number().int().min(1).max(AUTOTRADE_HARD_MAX_LEVERAGE).default(3),
+  volatileTrendEnabled: z.boolean().default(true),
+  volatileTrendMinVolume24hUsdt: z.number().nonnegative().default(300_000),
+  volatileTrendTpPnlUsdt: z.number().positive().default(0.05),
+  volatileTrendSlPnlUsdt: z.number().positive().default(0.001),
+  volatileTrendMaxPositions: z.number().int().min(0).max(8).default(0),
+  volatileTrendMarginPerOrderUsdt: z.number().nonnegative().default(0),
+  volatileTrendMaxLeverage: z.number().int().min(1).max(AUTOTRADE_HARD_MAX_LEVERAGE).default(3),
+  manuallyStopped: z.boolean().default(false),
 });
 
 export type AutotradeConfig = z.infer<typeof autotradeConfigSchema>;
 export const DEFAULT_AUTOTRADE_CONFIG: AutotradeConfig = autotradeConfigSchema.parse({});
 
-export const autotradeConfigPatchSchema = autotradeConfigSchema
-  .omit({ engineStatus: true })
-  .partial();
+export const autotradeConfigPatchSchema = z.object({
+  dryRun: z.boolean().optional(),
+  marginPerLegUsdt: z.number().positive().max(25).optional(),
+  leverage: z.number().int().min(1).max(AUTOTRADE_HARD_MAX_LEVERAGE).optional(),
+  minNetProfitBps: z.number().nonnegative().optional(),
+  slippageBps: z.number().nonnegative().optional(),
+  preferMaker: z.boolean().optional(),
+  tickIntervalMs: z.number().int().min(5000).optional(),
+  maxOrdersPerMinute: z.number().int().min(1).max(12).optional(),
+  symbolCooldownSec: z.number().int().min(0).optional(),
+  maxOpenLegs: z.number().int().min(1).max(8).optional(),
+  hedgeModeEnabled: z.boolean().optional(),
+  autoArmTriggers: z.boolean().optional(),
+  dailyLossTimezone: z.enum(["America/Toronto", "UTC"]).optional(),
+  symbols: z.array(z.string().min(1)).optional(),
+  altcoinOnly: z.boolean().optional(),
+  dynamicScaling: z.boolean().optional(),
+  extraScalpEnabled: z.boolean().optional(),
+  extraScalpMonitorIntervalSec: z.number().int().min(10).max(300).optional(),
+  extraScalpMinNetProfitUsdt: z.number().nonnegative().optional(),
+  extraScalpMaxPositions: z.number().int().min(0).max(8).optional(),
+  extraScalpMarginPerOrderUsdt: z.number().nonnegative().optional(),
+  extraScalpMaxLeverage: z.number().int().min(1).max(AUTOTRADE_HARD_MAX_LEVERAGE).optional(),
+  volatileTrendEnabled: z.boolean().optional(),
+  volatileTrendMinVolume24hUsdt: z.number().nonnegative().optional(),
+  volatileTrendTpPnlUsdt: z.number().positive().optional(),
+  volatileTrendSlPnlUsdt: z.number().positive().optional(),
+  volatileTrendMaxPositions: z.number().int().min(0).max(8).optional(),
+  volatileTrendMarginPerOrderUsdt: z.number().nonnegative().optional(),
+  volatileTrendMaxLeverage: z.number().int().min(1).max(AUTOTRADE_HARD_MAX_LEVERAGE).optional(),
+});
 export type AutotradeConfigPatch = z.infer<typeof autotradeConfigPatchSchema>;
+
+export function parseAutotradeConfigPatch(input: unknown): AutotradeConfigPatch {
+  const parsed = autotradeConfigPatchSchema.parse(input ?? {});
+  if (!input || typeof input !== "object") return {};
+  const source = input as Record<string, unknown>;
+  const patch: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (Object.prototype.hasOwnProperty.call(source, key) && source[key] !== undefined && value !== undefined) {
+      patch[key] = value;
+    }
+  }
+  return patch as AutotradeConfigPatch;
+}
 
 export const triggerTypeSchema = z.enum([
   "PRICE_ABOVE",

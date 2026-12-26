@@ -39,10 +39,16 @@ export function autotradeReserveFloor(
   policy: RiskPolicy,
   context?: Omit<ReserveFloorInput, "userReserveFloorUsdt">,
 ): number {
-  if (!context) return Math.max(0, policy.minUnallocatedReserveUsdt);
+  const userReserveFloorUsdt =
+    typeof policy.minUnallocatedReserveUsdt === "number" &&
+    Number.isFinite(policy.minUnallocatedReserveUsdt) &&
+    policy.minUnallocatedReserveUsdt >= 0
+      ? policy.minUnallocatedReserveUsdt
+      : 0;
+  if (!context) return userReserveFloorUsdt;
   return computeReserveFloor({
     ...context,
-    userReserveFloorUsdt: policy.minUnallocatedReserveUsdt,
+    userReserveFloorUsdt,
   }).effectiveReserveFloorUsdt;
 }
 

@@ -283,6 +283,7 @@ describe("reserve floor tool sync", () => {
     assert.match(tickText, /"scaling"/);
     assert.match(tickText, /"effectiveReserveFloorUsdt"/);
 
+    await autotrade.stop();
     await client.close();
     await server.close();
     resetAutotradeEngineForTests();

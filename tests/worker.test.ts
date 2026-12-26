@@ -85,3 +85,33 @@ describe("worker auth and routing", () => {
     assert.doesNotMatch(text, /test-secret/);
   });
 });
+
+describe("worker MCP auth failure rate limit", () => {
+  it("returns 429 after 20 failed bearer checks from the same client within a minute", async () => {
+    const { resetMcpAuthRateLimitForTests } = await import("../src/worker.js");
+    resetMcpAuthRateLimitForTests();
+    const bad = () =>
+      handleWorkerRequest(
+        new Request("https://example.test/mcp", {
+          method: "POST",
+          headers: { Authorization: "Bearer wrong-token", "cf-connecting-ip": "203.0.113.9" },
+        }),
+        env,
+      );
+    for (let i = 0; i < 20; i += 1) {
+      assert.equal((await bad()).status, 401);
+    }
+    assert.equal((await bad()).status, 429);
+    const other = await handleWorkerRequest(
+      new Request("https://example.test/mcp", {
+        method: "POST",
+        headers: { Authorization: "Bearer wrong-token", "cf-connecting-ip": "203.0.113.10" },
+      }),
+      env,
+    );
+    assert.equal(other.status, 401);
+    const health = await handleWorkerRequest(new Request("https://example.test/health"), env);
+    assert.equal(health.status, 200);
+    resetMcpAuthRateLimitForTests();
+  });
+});

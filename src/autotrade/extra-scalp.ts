@@ -30,6 +30,8 @@ export interface ExtraScalpState {
   closesCount: number;
   realizedNetProfitUsdt: number;
   lastMonitorAt: number;
+  lastSkipReason?: string;
+  lastCycleSummary?: string;
 }
 
 export interface ExtraScalpPlan {
@@ -57,7 +59,11 @@ export const EMPTY_EXTRA_SCALP_STATE: ExtraScalpState = {
   closesCount: 0,
   realizedNetProfitUsdt: 0,
   lastMonitorAt: 0,
+  lastSkipReason: "",
+  lastCycleSummary: "",
 };
+
+export const EXTRA_SCALP_PREFERRED_SYMBOLS = ["XRPUSDT", "DOGEUSDT", "SOLUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT"];
 
 export function normalizePositionSide(side: string | undefined): "LONG" | "SHORT" {
   const value = (side ?? "").trim().toUpperCase();
@@ -153,7 +159,7 @@ export function extraScalpLeverageCap(input: {
 
 function tierTarget(tier: ScalingTier, deployableUsdt: number): number {
   if (tier === "INSUFFICIENT") return 0;
-  if (tier === "MICRO") return deployableUsdt >= 8 ? 2 : 1;
+  if (tier === "MICRO") return deployableUsdt >= 4 ? 2 : deployableUsdt > 0 ? 1 : 0;
   if (tier === "SMALL") return deployableUsdt >= 45 ? 3 : 2;
   if (tier === "MEDIUM") return deployableUsdt >= 180 ? 4 : 3;
   return deployableUsdt >= 600 ? 6 : 4;
@@ -161,7 +167,11 @@ function tierTarget(tier: ScalingTier, deployableUsdt: number): number {
 
 function tierMargin(tier: ScalingTier, deployableUsdt: number): number {
   if (tier === "INSUFFICIENT") return 0;
-  if (tier === "MICRO") return Math.min(deployableUsdt, Math.max(1.5, deployableUsdt * 0.25));
+  if (tier === "MICRO") {
+    const target = tierTarget(tier, deployableUsdt);
+    const perSlot = target > 0 ? deployableUsdt / target : deployableUsdt;
+    return Math.min(1.8, Math.max(1.5, Math.min(perSlot, deployableUsdt * 0.25 || 1.5)));
+  }
   if (tier === "SMALL") return deployableUsdt * 0.08;
   if (tier === "MEDIUM") return deployableUsdt * 0.06;
   return deployableUsdt * 0.05;
@@ -191,6 +201,9 @@ export function computeExtraScalpPlan(input: {
   const autoMargin = tierMargin(input.scaling.tier, input.scaling.deployableUsdt);
   let marginPerOrderUsdt =
     input.config.extraScalpMarginPerOrderUsdt > 0 ? input.config.extraScalpMarginPerOrderUsdt : autoMargin;
+  if (input.scaling.tier === "MICRO" && input.scaling.deployableUsdt >= 4) {
+    marginPerOrderUsdt = Math.min(marginPerOrderUsdt, autoMargin, maxPortfolioMarginUsdt / 2);
+  }
   marginPerOrderUsdt = Math.min(marginPerOrderUsdt, input.policy.maxMarginPerTradeUsdt, maxPortfolioMarginUsdt);
   if (safeTarget > 0 && marginPerOrderUsdt > 0) {
     safeTarget = Math.min(safeTarget, Math.max(1, Math.floor(maxPortfolioMarginUsdt / marginPerOrderUsdt)));
@@ -222,13 +235,13 @@ export function candidateFitsExtraScalp(input: {
   deployableUsdt: number;
   maxMarginPerTradeUsdt: number;
 }): boolean {
-  if (input.market.rejectReason) return false;
+  if (input.market.rejectReason && !/minTradeVolume/i.test(input.market.rejectReason)) return false;
   const minMargin = minExchangeMarginUsdt(input.market, input.leverage);
+  const safeOrderMarginUsdt = Math.min(input.deployableUsdt, input.maxMarginPerTradeUsdt);
   return (
     Number.isFinite(minMargin) &&
-    minMargin <= input.deployableUsdt + 1e-9 &&
-    minMargin <= input.maxMarginPerTradeUsdt + 1e-9 &&
-    Math.max(minMargin, input.marginPerOrderUsdt) <= input.deployableUsdt + 1e-9
+    minMargin <= safeOrderMarginUsdt + 1e-9 &&
+    Math.max(minMargin, Math.min(input.marginPerOrderUsdt, safeOrderMarginUsdt)) <= input.deployableUsdt + 1e-9
   );
 }
 
@@ -239,8 +252,9 @@ export function rankExtraScalpCandidates(
   const taken = new Set(occupied.map((row) => `${row.symbol.toUpperCase()}:${normalizePositionSide(row.side)}`));
   const ranked: Array<{ market: AnalyzedMarket; side: "LONG" | "SHORT"; score: number }> = [];
   for (const market of markets) {
-    if (market.rejectReason) continue;
-    const liquidityBoost = Math.log10(Math.max(market.quoteVolume24h, 1));
+    if (market.rejectReason && !/minTradeVolume/i.test(market.rejectReason)) continue;
+    const preferredBoost = EXTRA_SCALP_PREFERRED_SYMBOLS.includes(market.symbol.toUpperCase()) ? 8 : 0;
+    const liquidityBoost = Math.log10(Math.max(market.quoteVolume24h, 1)) + preferredBoost;
     if (market.longScore >= 14 && market.longScore >= market.shortScore) {
       const key = `${market.symbol.toUpperCase()}:LONG`;
       if (!taken.has(key)) ranked.push({ market, side: "LONG", score: market.longScore + liquidityBoost });

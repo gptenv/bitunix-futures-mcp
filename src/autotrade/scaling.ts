@@ -92,7 +92,12 @@ export function positionSafetyBufferUsdt(
 }
 
 export function computeReserveFloor(input: ReserveFloorInput): ReserveFloorResult {
-  const userReserveFloorUsdt = Math.max(0, input.userReserveFloorUsdt);
+  const userReserveFloorUsdt =
+    typeof input.userReserveFloorUsdt === "number" &&
+    Number.isFinite(input.userReserveFloorUsdt) &&
+    input.userReserveFloorUsdt >= 0
+      ? input.userReserveFloorUsdt
+      : 0;
   const equityUsdt = Math.max(0, input.equityUsdt);
   const availableUsdt = Number.isFinite(input.availableUsdt) ? Math.max(0, input.availableUsdt) : 0;
   const cushion = operationalCushionUsdt(equityUsdt);
@@ -182,7 +187,12 @@ export function computeScaling(input: {
   const leverageCap = Math.min(input.policy.maxLeverage, AUTOTRADE_HARD_MAX_LEVERAGE, input.config.leverage || 3);
   const slBps = input.slBps ?? (1 / Math.max(leverageCap, 1)) * 10_000 * 0.4;
   const floor = computeReserveFloor({
-    userReserveFloorUsdt: input.policy.minUnallocatedReserveUsdt,
+    userReserveFloorUsdt:
+      typeof input.policy.minUnallocatedReserveUsdt === "number" &&
+      Number.isFinite(input.policy.minUnallocatedReserveUsdt) &&
+      input.policy.minUnallocatedReserveUsdt >= 0
+        ? input.policy.minUnallocatedReserveUsdt
+        : 0,
     equityUsdt: input.equityUsdt,
     availableUsdt: input.availableUsdt,
     openMarginUsdt: input.openMarginUsdt,

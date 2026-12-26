@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile, chmod } from "node:fs/promises";
 import { dirname } from "node:path";
 import { DEFAULT_RISK_POLICY, riskPolicySchema, type RiskPolicy } from "./schema.js";
 import { normalizePolicy, parseStoredPolicy, type PolicyStore } from "./store.js";
-import { riskPolicyPatchSchema, type RiskPolicyPatch } from "./schema.js";
+import { mergeRiskPolicy, type RiskPolicyPatch } from "./schema.js";
 
 /** Node-only file persistence for the optional local stdio entrypoint. */
 export class FilePolicyStore implements PolicyStore {
@@ -42,12 +42,6 @@ export class FilePolicyStore implements PolicyStore {
 
   async update(patch: RiskPolicyPatch): Promise<RiskPolicy> {
     const current = await this.load();
-    const parsedPatch = riskPolicyPatchSchema.parse(patch);
-    return this.save(
-      riskPolicySchema.parse({
-        ...current,
-        ...parsedPatch,
-      }),
-    );
+    return this.save(normalizePolicy(mergeRiskPolicy(current, patch)));
   }
 }

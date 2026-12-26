@@ -15,6 +15,8 @@ export function armTriggersFromAnalysis(
   reserveHeadroomUsdt: number,
   nowMs: number,
   reserveFloorUsdt = 0,
+  extraScalpPositionIds: Iterable<string> = [],
+  protectedPositionIds: Iterable<string> = [],
 ): AutotradeTrigger[] {
   if (!config.autoArmTriggers) return [];
   const armed: AutotradeTrigger[] = [];
@@ -83,19 +85,28 @@ export function armTriggersFromAnalysis(
     }
   }
 
+  const extraIds = new Set([...extraScalpPositionIds].map((id) => id.trim()).filter(Boolean));
+  const protectedIds = new Set(
+    [...extraIds, ...protectedPositionIds].map((id) => id.trim()).filter(Boolean),
+  );
   for (const position of positions) {
     const entry = toNumber(position.avgOpenPrice);
     const side = normalizePositionSide(position.side);
-    armed.push({
-      id: triggerId("PNL_TAKE_PROFIT", `${position.symbol}:${position.positionId}`, 8),
-      type: "PNL_TAKE_PROFIT",
-      symbol: position.symbol,
-      status: "ACTIVE",
-      threshold: 8,
-      side,
-      note: `Take profit if ${position.symbol} ${side} unrealized PnL reaches target`,
-      createdAt: nowMs,
-    });
+    if (!protectedIds.has(position.positionId)) {
+      armed.push({
+        id: triggerId("PNL_TAKE_PROFIT", `${position.symbol}:${position.positionId}`, 8),
+        type: "PNL_TAKE_PROFIT",
+        symbol: position.symbol,
+        status: "ACTIVE",
+        threshold: 8,
+        side,
+        note: `Take profit if ${position.symbol} ${side} unrealized PnL reaches target`,
+        createdAt: nowMs,
+      });
+    }
+    if (protectedIds.has(position.positionId) && !extraIds.has(position.positionId)) {
+      continue;
+    }
     armed.push({
       id: triggerId("DRAWDOWN_HEDGE", `${position.symbol}:${position.positionId}`, entry),
       type: "DRAWDOWN_HEDGE",

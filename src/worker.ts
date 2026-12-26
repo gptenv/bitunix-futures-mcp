@@ -2,6 +2,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { authorizeBearer } from "./auth.js";
 import { logError } from "./logger.js";
 import { createRuntime, type RuntimeEnv } from "./runtime.js";
+import { VOLATILE_TREND_MONITOR_INTERVAL_SEC } from "./autotrade/volatile-trend.js";
 
 
 function json(data: unknown, status = 200): Response {
@@ -29,6 +30,35 @@ async function handleMcp(request: Request, env: RuntimeEnv): Promise<Response> {
   }
 }
 
+
+const MCP_AUTH_WINDOW_MS = 60_000;
+const MCP_AUTH_MAX_FAILURES = 20;
+const mcpAuthFailures = new Map<string, number[]>();
+
+function requestClientKey(request: Request): string {
+  const forwarded = request.headers.get("cf-connecting-ip") ?? request.headers.get("x-forwarded-for");
+  const ip = forwarded?.split(",")[0]?.trim();
+  return ip && ip.length > 0 ? ip : "unknown";
+}
+
+function tooManyAuthFailures(request: Request, now = Date.now()): boolean {
+  const key = requestClientKey(request);
+  const recent = (mcpAuthFailures.get(key) ?? []).filter((stamp) => now - stamp < MCP_AUTH_WINDOW_MS);
+  mcpAuthFailures.set(key, recent);
+  return recent.length >= MCP_AUTH_MAX_FAILURES;
+}
+
+function noteAuthFailure(request: Request, now = Date.now()): void {
+  const key = requestClientKey(request);
+  const recent = (mcpAuthFailures.get(key) ?? []).filter((stamp) => now - stamp < MCP_AUTH_WINDOW_MS);
+  recent.push(now);
+  mcpAuthFailures.set(key, recent);
+}
+
+export function resetMcpAuthRateLimitForTests(): void {
+  mcpAuthFailures.clear();
+}
+
 export async function handleWorkerRequest(request: Request, env: RuntimeEnv): Promise<Response> {
   const url = new URL(request.url);
 
@@ -48,8 +78,13 @@ export async function handleWorkerRequest(request: Request, env: RuntimeEnv): Pr
     return json({ error: "MCP_AUTH_TOKEN is not configured" }, 503);
   }
 
+  if (tooManyAuthFailures(request)) {
+    return json({ error: "Too many requests" }, 429);
+  }
+
   const authorized = await authorizeBearer(request, env.MCP_AUTH_TOKEN);
   if (!authorized) {
+    noteAuthFailure(request);
     return json({ error: "Unauthorized" }, 401);
   }
 
@@ -73,13 +108,15 @@ function sleep(ms: number): Promise<void> {
  * The extra scalp monitor is also driven here. Cron Triggers fire at most once
  * per minute, so when the configured monitor interval is under a minute the
  * handler runs the monitor, waits one interval, and runs it again, giving the
- * requested ~30 second cadence. Each pass re-reads persisted state and stops
- * early if the engine was stopped in the meantime.
+ * requested ~30 second cadence. The volatile-trend TP/SL monitor is driven the
+ * same way (30 second interval, second pass within the same cron invocation).
+ * Each pass re-reads persisted state and stops early if the engine was stopped
+ * in the meantime.
  */
 export async function handleScheduledTick(
   env: RuntimeEnv,
   options: { sleep?: (ms: number) => Promise<void> } = {},
-): Promise<{ ran: boolean; reason?: string; extraScalpPasses?: number }> {
+): Promise<{ ran: boolean; reason?: string; extraScalpPasses?: number; volatileTrendPasses?: number }> {
   const runtime = createRuntime(env);
   const status = (await runtime.autotrade.status()) as {
     engineStatus?: string;
@@ -106,7 +143,25 @@ export async function handleScheduledTick(
       await monitorOnce();
     }
   }
-  return { ran: true, extraScalpPasses };
+  let volatileTrendPasses = 0;
+  const volatileOnce = async (): Promise<boolean> => {
+    const config = await runtime.autotradeStore.loadConfig();
+    if (config.engineStatus !== "RUNNING" || !config.volatileTrendEnabled) return false;
+    await runtime.autotrade.monitorVolatileTrend();
+    volatileTrendPasses += 1;
+    return true;
+  };
+  if (await volatileOnce()) {
+    if (VOLATILE_TREND_MONITOR_INTERVAL_SEC < 60) {
+      const nodeTest =
+        typeof process !== "undefined" && Boolean(process.env?.NODE_TEST_CONTEXT);
+      await (options.sleep ?? (nodeTest ? async () => undefined : sleep))(
+        VOLATILE_TREND_MONITOR_INTERVAL_SEC * 1000,
+      );
+      await volatileOnce();
+    }
+  }
+  return { ran: true, extraScalpPasses, volatileTrendPasses };
 }
 
 export default {

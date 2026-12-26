@@ -62,6 +62,21 @@ describe("MCP tool surface", () => {
     assert.match(text, /"dryRun": true/);
     assert.doesNotMatch(text, /test-secret/);
 
+    await client.callTool({
+      name: "bitunix_set_risk_policy",
+      arguments: { dryRun: false, preauthorizedTrading: true, minUnallocatedReserveUsdt: 0 },
+    });
+    await client.callTool({
+      name: "bitunix_set_risk_policy",
+      arguments: { maxLeverage: 4 },
+    });
+    const merged = await client.callTool({ name: "bitunix_get_risk_policy", arguments: {} });
+    const mergedText = merged.content[0] && "text" in merged.content[0] ? merged.content[0].text : "";
+    assert.match(mergedText, /"dryRun": false/);
+    assert.match(mergedText, /"preauthorizedTrading": true/);
+    assert.match(mergedText, /"minUnallocatedReserveUsdt": 0/);
+    assert.match(mergedText, /"maxLeverage": 4/);
+
     await client.close();
     await server.close();
   });

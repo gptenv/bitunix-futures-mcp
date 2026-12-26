@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { AutotradeEngine } from "../autotrade/engine.js";
 import { triggerTypeSchema } from "../autotrade/config.js";
 import type { BitunixClient } from "../bitunix/client.js";
-import { HARD_MAX_LEVERAGE, riskPolicyPatchSchema } from "../policy/schema.js";
+import { HARD_MAX_LEVERAGE } from "../policy/schema.js";
 import type { PolicyStore } from "../policy/store.js";
 import { listMarkets, scanFutures } from "../scanner/scan.js";
 import { serializeEngineError, TradingEngine } from "../trading/engine.js";
@@ -209,8 +209,7 @@ export function createMcpServer(deps: ServerDeps): McpServer {
     },
     async (args) =>
       runTool(async () => {
-        const patch = riskPolicyPatchSchema.parse(args);
-        const policy = await deps.policies.update(patch);
+        const policy = await deps.policies.update(args);
         return { path: deps.policies.location, policy };
       }),
   );
@@ -358,7 +357,7 @@ export function createMcpServer(deps: ServerDeps): McpServer {
     {
       title: "Configure the autotrade engine",
       description:
-        "Update autonomous scalping config. Does not start the engine. tickIntervalMs must be at least 5000 and maxOrdersPerMinute cannot exceed 12. minUnallocatedReserveUsdt syncs with the persisted risk policy; 0 selects the automatic hard minimum floor. extraScalp* settings persist across start and status.",
+        "Update autonomous scalping config. Does not start the engine. tickIntervalMs must be at least 5000 and maxOrdersPerMinute cannot exceed 12. minUnallocatedReserveUsdt syncs with the persisted risk policy; 0 selects the automatic hard minimum floor. extraScalp* and volatileTrend* settings persist across start and status.",
       inputSchema: {
         marginPerLegUsdt: z.number().positive().max(25).optional(),
         leverage: z.number().int().min(1).max(5).optional(),
@@ -383,6 +382,13 @@ export function createMcpServer(deps: ServerDeps): McpServer {
         extraScalpMaxPositions: z.number().int().min(0).max(8).optional(),
         extraScalpMarginPerOrderUsdt: z.number().nonnegative().optional(),
         extraScalpMaxLeverage: z.number().int().min(1).max(5).optional(),
+        volatileTrendEnabled: z.boolean().optional(),
+        volatileTrendMinVolume24hUsdt: z.number().nonnegative().optional(),
+        volatileTrendTpPnlUsdt: z.number().positive().optional(),
+        volatileTrendSlPnlUsdt: z.number().positive().optional(),
+        volatileTrendMaxPositions: z.number().int().min(0).max(8).optional(),
+        volatileTrendMarginPerOrderUsdt: z.number().nonnegative().optional(),
+        volatileTrendMaxLeverage: z.number().int().min(1).max(5).optional(),
       },
       annotations: writeSafe,
     },
@@ -394,7 +400,7 @@ export function createMcpServer(deps: ServerDeps): McpServer {
     {
       title: "Start the autotrade loop",
       description:
-        "Start the non-overlapping autonomous monitoring loop. Live mode requires confirmLive=true. The engine stays STOPPED and dry-run until explicitly armed.",
+        "Start the non-overlapping autonomous monitoring loop. Live mode requires confirmLive=true. Process boot leaves autotrade stopped until this tool is called.",
       inputSchema: {
         mode: z.enum(["dry_run", "live"]),
         confirmLive: z.boolean().optional(),

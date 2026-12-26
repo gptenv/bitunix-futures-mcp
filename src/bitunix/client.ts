@@ -477,16 +477,30 @@ export class BitunixClient {
       headers.sign = sign;
     }
 
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
     const init: RequestInit = {
       method,
       headers,
+      signal: controller.signal,
     };
     if (method === "POST") {
       init.body = bodyString;
     }
 
-    const response = await this.fetchImpl(url.toString(), init);
-    const text = await response.text();
+    let response: Response;
+    let text: string;
+    try {
+      response = await this.fetchImpl(url.toString(), init);
+      text = await response.text();
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new BitunixApiError(`Bitunix request timed out after 15000 ms for ${path}`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
     let parsed: BitunixEnvelope<T> | undefined;
     try {
       parsed = text ? (JSON.parse(text) as BitunixEnvelope<T>) : undefined;

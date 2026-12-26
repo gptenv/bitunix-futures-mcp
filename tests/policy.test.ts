@@ -9,9 +9,11 @@ import {
   evaluateOpenRisk,
   evaluateStopLoss,
 } from "../src/policy/guards.js";
-import { DEFAULT_RISK_POLICY } from "../src/policy/schema.js";
+import { DEFAULT_RISK_POLICY, parseRiskPolicyPatch } from "../src/policy/schema.js";
 import { FilePolicyStore } from "../src/policy/file-store.js";
-import { KvPolicyStore, MemoryPolicyStore } from "../src/policy/store.js";
+import { KvPolicyStore, MemoryPolicyStore, parseStoredPolicy } from "../src/policy/store.js";
+import { computeReserveFloor } from "../src/autotrade/scaling.js";
+import { maxStopDistanceBps } from "../src/risk/guardrails.js";
 
 const baseOpen = {
   policy: DEFAULT_RISK_POLICY,
@@ -71,6 +73,60 @@ describe("risk policy defaults and persistence", () => {
     const loaded = await store.load();
     assert.equal(loaded.dryRun, false);
     assert.equal(loaded.maxLeverage, 3);
+  });
+
+  it("persists minUnallocatedReserveUsdt 0 and uses the automatic hard minimum floor", async () => {
+    const store = new MemoryPolicyStore();
+    await store.update({ minUnallocatedReserveUsdt: 0, dryRun: false, preauthorizedTrading: true });
+    const loaded = await store.load();
+    assert.equal(loaded.minUnallocatedReserveUsdt, 0);
+
+    const kvData = new Map<string, string>();
+    const kv = {
+      async get(key: string) {
+        return kvData.get(key) ?? null;
+      },
+      async put(key: string, value: string) {
+        kvData.set(key, value);
+      },
+    };
+    const kvStore = new KvPolicyStore(kv);
+    await kvStore.save(loaded);
+    const roundTrip = await kvStore.load();
+    assert.equal(roundTrip.minUnallocatedReserveUsdt, 0);
+    assert.equal(parseStoredPolicy({ ...roundTrip, minUnallocatedReserveUsdt: 0 }).minUnallocatedReserveUsdt, 0);
+
+    const floor = computeReserveFloor({
+      userReserveFloorUsdt: roundTrip.minUnallocatedReserveUsdt,
+      equityUsdt: 30,
+      availableUsdt: 30,
+      openMarginUsdt: 0,
+      leverage: 3,
+      slBps: maxStopDistanceBps(3),
+      slippageBps: 3,
+      positions: [],
+    });
+    assert.equal(floor.userReserveFloorUsdt, 0);
+    assert.ok(floor.hardMinReserveFloorUsdt > 0);
+    assert.equal(floor.effectiveReserveFloorUsdt, floor.hardMinReserveFloorUsdt);
+    assert.notEqual(floor.effectiveReserveFloorUsdt, 100);
+  });
+
+  it("merges partial risk policy updates without resetting omitted persisted fields", async () => {
+    assert.deepEqual(parseRiskPolicyPatch({}), {});
+    const store = new MemoryPolicyStore();
+    await store.update({
+      dryRun: false,
+      preauthorizedTrading: true,
+      minUnallocatedReserveUsdt: 0,
+      maxLeverage: 4,
+    });
+    const updated = await store.update({ maxDailyLossUsdt: 12 });
+    assert.equal(updated.dryRun, false);
+    assert.equal(updated.preauthorizedTrading, true);
+    assert.equal(updated.minUnallocatedReserveUsdt, 0);
+    assert.equal(updated.maxLeverage, 4);
+    assert.equal(updated.maxDailyLossUsdt, 12);
   });
 });
 

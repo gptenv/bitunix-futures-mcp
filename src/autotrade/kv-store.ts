@@ -1,7 +1,7 @@
 import {
   DEFAULT_AUTOTRADE_CONFIG,
-  autotradeConfigPatchSchema,
   autotradeConfigSchema,
+  parseAutotradeConfigPatch,
   parseAutotradeConfig,
   type AutotradeConfig,
   type AutotradeConfigPatch,
@@ -10,10 +10,18 @@ import {
 } from "./config.js";
 import {
   EMPTY_EXTRA_SCALP_STATE,
-  type ExtraScalpPosition,
   type ExtraScalpState,
 } from "./extra-scalp.js";
-import { MemoryAutotradeStore, type AutotradeStore, type PolicyKvLike } from "./store.js";
+import { EMPTY_VOLATILE_TREND_STATE, type VolatileTrendState } from "./volatile-trend.js";
+import {
+  MemoryAutotradeStore,
+  normalizeExtraScalpState,
+  normalizeVolatileTrendState,
+  type AutotradeLockName,
+  type AutotradeLockResult,
+  type AutotradeStore,
+  type PolicyKvLike,
+} from "./store.js";
 
 export const AUTOTRADE_KV_CONFIG_KEY = "autotrade:config";
 export const AUTOTRADE_KV_TRIGGERS_KEY = "autotrade:triggers";
@@ -21,6 +29,8 @@ export const AUTOTRADE_KV_EVENTS_KEY = "autotrade:events";
 export const AUTOTRADE_KV_RUNTIME_KEY = "autotrade:runtime";
 export const AUTOTRADE_KV_BOOT_KEY = "autotrade:boot";
 export const AUTOTRADE_KV_EXTRA_SCALP_KEY = "autotrade:extra-scalp";
+export const AUTOTRADE_KV_VOLATILE_TREND_KEY = "autotrade:volatile-trend";
+export const AUTOTRADE_KV_LOCK_PREFIX = "autotrade:lock:";
 
 const MAX_EVENTS = 200;
 
@@ -57,7 +67,7 @@ export class KvAutotradeStore implements AutotradeStore {
   }
 
   async updateConfig(patch: AutotradeConfigPatch): Promise<AutotradeConfig> {
-    const parsed = autotradeConfigPatchSchema.parse(patch);
+    const parsed = parseAutotradeConfigPatch(patch);
     const current = await this.loadConfig();
     return this.saveConfig(autotradeConfigSchema.parse({ ...current, ...parsed }));
   }
@@ -97,24 +107,46 @@ export class KvAutotradeStore implements AutotradeStore {
 
   async loadExtraScalpState(): Promise<ExtraScalpState> {
     const raw = await readJson<Partial<ExtraScalpState>>(this.kv, AUTOTRADE_KV_EXTRA_SCALP_KEY);
-    if (!raw || typeof raw !== "object") return { ...EMPTY_EXTRA_SCALP_STATE, positions: [] };
-    return {
-      positions: Array.isArray(raw.positions) ? raw.positions.map((position) => ({ ...(position as ExtraScalpPosition) })) : [],
-      closesCount: Number(raw.closesCount ?? 0) || 0,
-      realizedNetProfitUsdt: Number(raw.realizedNetProfitUsdt ?? 0) || 0,
-      lastMonitorAt: Number(raw.lastMonitorAt ?? 0) || 0,
-    };
+    if (!raw || typeof raw !== "object") return normalizeExtraScalpState(EMPTY_EXTRA_SCALP_STATE);
+    return normalizeExtraScalpState(raw);
   }
 
   async saveExtraScalpState(state: ExtraScalpState): Promise<ExtraScalpState> {
-    const stored: ExtraScalpState = {
-      closesCount: state.closesCount,
-      realizedNetProfitUsdt: state.realizedNetProfitUsdt,
-      lastMonitorAt: state.lastMonitorAt,
-      positions: state.positions.map((position) => ({ ...position })),
-    };
-    await this.kv.put(AUTOTRADE_KV_EXTRA_SCALP_KEY, JSON.stringify(stored));
+    await this.kv.put(AUTOTRADE_KV_EXTRA_SCALP_KEY, JSON.stringify(normalizeExtraScalpState(state)));
     return this.loadExtraScalpState();
+  }
+
+  async loadVolatileTrendState(): Promise<VolatileTrendState> {
+    const raw = await readJson<Partial<VolatileTrendState>>(this.kv, AUTOTRADE_KV_VOLATILE_TREND_KEY);
+    if (!raw || typeof raw !== "object") return normalizeVolatileTrendState(EMPTY_VOLATILE_TREND_STATE);
+    return normalizeVolatileTrendState(raw);
+  }
+
+  async saveVolatileTrendState(state: VolatileTrendState): Promise<VolatileTrendState> {
+    await this.kv.put(AUTOTRADE_KV_VOLATILE_TREND_KEY, JSON.stringify(normalizeVolatileTrendState(state)));
+    return this.loadVolatileTrendState();
+  }
+
+  /**
+   * Best-effort cross-isolate lock stored in POLICY_KV. A lock older than ttlMs
+   * (45 seconds in the engine) is reclaimed so a hung request cannot wedge a loop.
+   * KV is eventually consistent, so the in-memory lock in the engine remains the
+   * primary guard within one isolate.
+   */
+  async tryAcquireLock(name: AutotradeLockName, nowMs: number, ttlMs: number): Promise<AutotradeLockResult> {
+    const key = `${AUTOTRADE_KV_LOCK_PREFIX}${name}`;
+    const raw = await this.kv.get(key);
+    const parsed = raw ? Number(raw) : Number.NaN;
+    const heldAt = Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+    if (heldAt !== undefined && nowMs - heldAt < ttlMs) {
+      return { acquired: false, reclaimed: false, heldAt };
+    }
+    await this.kv.put(key, String(nowMs));
+    return { acquired: true, reclaimed: heldAt !== undefined, heldAt };
+  }
+
+  async releaseLock(name: AutotradeLockName): Promise<void> {
+    await this.kv.put(`${AUTOTRADE_KV_LOCK_PREFIX}${name}`, "");
   }
 
   async loadRuntimeState(): Promise<unknown> {

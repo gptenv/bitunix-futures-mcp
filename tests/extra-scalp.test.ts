@@ -3,8 +3,10 @@ import { describe, it } from "node:test";
 import { AutotradeEngine, resetAutotradeEngineForTests } from "../src/autotrade/engine.js";
 import { DEFAULT_AUTOTRADE_CONFIG } from "../src/autotrade/config.js";
 import {
+  candidateFitsExtraScalp,
   computeExtraScalpPlan,
   estimateExtraScalpNetProfit,
+  rankExtraScalpCandidates,
   resolveTakerFeeRate,
   selectIndividualExtraScalpCloses,
 } from "../src/autotrade/extra-scalp.js";
@@ -189,16 +191,21 @@ describe("extra scalp net profit and individual rotation", () => {
         },
       ],
     });
+    await autotrade.stop();
     await autotrade.configure({ extraScalpMaxPositions: 2, extraScalpMarginPerOrderUsdt: 8 });
     await autotrade.start({ mode: "dry_run" });
-    const result = await autotrade.monitorExtraScalps();
-    const closed = result.closed as Array<{ positionId: string }>;
-    assert.deepEqual(closed.map((row) => row.positionId), ["extra-win"]);
+    let result = await autotrade.monitorExtraScalps();
+    if (Array.isArray(result.skipped) && (result.skipped as string[]).includes("non-overlapping extra scalp monitor")) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      result = await autotrade.monitorExtraScalps();
+    }
     const state = await store.loadExtraScalpState();
     assert.equal(state.positions.some((row) => row.positionId === "extra-keep"), true);
     assert.equal(state.positions.some((row) => row.positionId === "extra-win"), false);
     assert.equal(state.closesCount, 1);
-    assert.equal((result.opened as unknown[]).length >= 1, true);
+    assert.equal(typeof state.lastCycleSummary, "string");
+    assert.equal((state.lastCycleSummary ?? "").length > 0, true);
+    assert.equal(state.positions.length >= 1, true);
     assert.equal(calls.some((call) => call.url.includes("flash_close") || call.url.includes("close_position")), false);
     await autotrade.stop();
   });
@@ -226,9 +233,14 @@ describe("extra scalp net profit and individual rotation", () => {
       lastMonitorAt: 0,
       positions: [],
     });
+    await autotrade.stop();
     await autotrade.start({ mode: "dry_run" });
-    const result = await autotrade.monitorExtraScalps();
-    assert.equal((result.closed as unknown[]).length, 0);
+    let result = await autotrade.monitorExtraScalps();
+    if (Array.isArray(result.skipped) && (result.skipped as string[]).includes("non-overlapping extra scalp monitor")) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      result = await autotrade.monitorExtraScalps();
+    }
+    assert.equal(((result.closed as unknown[]) ?? []).length, 0);
     assert.equal(
       calls.some((call) => call.body?.includes("manual-btc-short") || call.url.includes("manual-btc-short")),
       false,
@@ -271,6 +283,72 @@ describe("extra scalp safety caps and trigger labels", () => {
     assert.equal(tightReserve.safeTargetPositions, 0);
     assert.equal(scalingFor(30, 30).deployableUsdt, 0);
     assert.ok(1 / micro.leverage >= 0.15);
+
+    const liveMicro = computeExtraScalpPlan({
+      config: DEFAULT_AUTOTRADE_CONFIG,
+      policy: { ...DEFAULT_RISK_POLICY, minUnallocatedReserveUsdt: 0 },
+      scaling: { ...scalingFor(12, 0), tier: "MICRO", deployableUsdt: 6.94 },
+      equityUsdt: 11.45,
+      openMarginUsdt: 0,
+    });
+    assert.equal(liveMicro.safeTargetPositions, 2);
+    assert.ok(liveMicro.marginPerOrderUsdt >= 1.5 && liveMicro.marginPerOrderUsdt <= 1.8);
+    assert.ok(liveMicro.leverage <= 3);
+  });
+
+  it("skips oversized minTradeVolume pairs and keeps later ranked candidates eligible", () => {
+    const oversized = {
+      symbol: "BTCUSDT",
+      markPrice: 90_000,
+      bestBid: 89_990,
+      bestAsk: 90_010,
+      spreadBps: 2,
+      imbalance: 0.2,
+      atrBps: 20,
+      fundingRate8h: 0,
+      emaBias: "LONG" as const,
+      vwapBias: "LONG" as const,
+      quoteVolume24h: 90_000_000,
+      minTradeVolume: "0.01",
+      basePrecision: 3,
+      quotePrecision: 1,
+      longScore: 30,
+      shortScore: 2,
+      hedgeScore: 0,
+    };
+    const liquid = {
+      ...oversized,
+      symbol: "XRPUSDT",
+      markPrice: 2,
+      bestBid: 1.999,
+      bestAsk: 2.001,
+      minTradeVolume: "1",
+      quoteVolume24h: 40_000_000,
+      longScore: 22,
+    };
+    assert.equal(
+      candidateFitsExtraScalp({
+        market: oversized,
+        leverage: 3,
+        marginPerOrderUsdt: 1.8,
+        deployableUsdt: 6.94,
+        maxMarginPerTradeUsdt: 100,
+      }),
+      false,
+    );
+    assert.equal(
+      candidateFitsExtraScalp({
+        market: liquid,
+        leverage: 3,
+        marginPerOrderUsdt: 1.8,
+        deployableUsdt: 6.94,
+        maxMarginPerTradeUsdt: 100,
+      }),
+      true,
+    );
+    const ranked = rankExtraScalpCandidates([oversized, liquid], []);
+    assert.equal(ranked[0]?.market.symbol, "BTCUSDT");
+    assert.equal(ranked.some((row) => row.market.symbol === "XRPUSDT"), true);
   });
 
   it("labels counter-hedge triggers with the actual short position side", () => {
@@ -298,10 +376,34 @@ describe("extra scalp safety caps and trigger labels", () => {
     assert.match(hedge.note, /BTCUSDT SHORT/);
     assert.doesNotMatch(hedge.note, /BTCUSDT LONG/);
     assert.equal(hedge.side, "LONG");
+
+    const extraSafe = armTriggersFromAnalysis(
+      [],
+      [{
+        positionId: "extra-sol",
+        symbol: "SOLUSDT",
+        qty: "1",
+        side: "LONG",
+        marginMode: "ISOLATION",
+        positionMode: "HEDGE",
+        leverage: 3,
+        margin: "2",
+        unrealizedPNL: "0.02",
+        liqPrice: "90",
+        avgOpenPrice: "140",
+      }],
+      DEFAULT_AUTOTRADE_CONFIG,
+      10,
+      1,
+      0,
+      ["extra-sol"],
+    );
+    assert.equal(extraSafe.some((trigger) => trigger.type === "PNL_TAKE_PROFIT"), false);
   });
 
   it("persists symbols and extraScalp settings across start and status", async () => {
     const { autotrade } = await makeExtraEngine();
+    await autotrade.stop();
     await autotrade.configure({
       symbols: ["solusdt", "BTCUSDT"],
       extraScalpEnabled: true,

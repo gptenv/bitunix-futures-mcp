@@ -35,25 +35,33 @@ export async function analyzeMarkets(
   config: AutotradeConfig,
   scaling?: ScalingSnapshot,
   maxMarginPerTradeUsdt = 100,
-  options?: { anyMarket?: boolean },
+  options?: {
+    anyMarket?: boolean;
+    analyzeLimit?: number;
+    ignoreConfiguredSymbols?: boolean;
+    skipCapitalReject?: boolean;
+    minQuoteVolume24h?: number;
+    allowHighAtr?: boolean;
+  },
 ): Promise<{ universe: number; markets: AnalyzedMarket[] }> {
   const listed = await listMarkets(client, {
     altcoinOnly: options?.anyMarket ? false : config.altcoinOnly,
     usdtPerpetualsOnly: true,
-    minQuoteVolume24h: 1_000_000,
-    symbols: config.symbols.length > 0 ? config.symbols : undefined,
+    minQuoteVolume24h: options?.minQuoteVolume24h ?? 1_000_000,
+    symbols: options?.ignoreConfiguredSymbols ? undefined : config.symbols.length > 0 ? config.symbols : undefined,
   });
   const universe = listed.filter(
     (row) => row.status === "OPEN" && row.apiSupported !== false && row.markPrice > 0,
   );
-  const limit = scaling?.tier === "LARGE" ? LARGE_ANALYZE_LIMIT : ANALYZE_LIMIT;
+  const limit = options?.analyzeLimit ?? (scaling?.tier === "LARGE" ? LARGE_ANALYZE_LIMIT : ANALYZE_LIMIT);
   const candidates = universe.slice(0, limit);
   const markets: AnalyzedMarket[] = [];
 
   for (const market of candidates) {
-    const analyzed = await analyzeOne(client, market);
+    const analyzed = await analyzeOne(client, market, options?.allowHighAtr === true);
     if (!analyzed) continue;
     if (
+      !options?.skipCapitalReject &&
       scaling &&
       !analyzed.rejectReason &&
       !marketFitsCapital({
@@ -74,7 +82,11 @@ export async function analyzeMarkets(
   return { universe: universe.length, markets };
 }
 
-async function analyzeOne(client: BitunixClient, market: MarketRow): Promise<AnalyzedMarket | undefined> {
+async function analyzeOne(
+  client: BitunixClient,
+  market: MarketRow,
+  allowHighAtr = false,
+): Promise<AnalyzedMarket | undefined> {
   try {
     const [book, klines, pairs] = await Promise.all([
       client.getDepth(market.symbol, "15"),
@@ -109,7 +121,7 @@ async function analyzeOne(client: BitunixClient, market: MarketRow): Promise<Ana
     const rejectReason =
       metrics.spreadBps > MAX_SCALP_SPREAD_BPS
         ? `Spread ${metrics.spreadBps.toFixed(2)} bps is too wide for micro-scalping`
-        : atrBps > 120
+        : !allowHighAtr && atrBps > 120
           ? `ATR ${atrBps.toFixed(1)} bps is outside the scalp volatility regime`
           : undefined;
 

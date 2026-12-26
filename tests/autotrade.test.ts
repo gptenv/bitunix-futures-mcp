@@ -131,7 +131,7 @@ async function makeEngine(options?: {
     store,
     now: () => 1_700_000_100_000,
   });
-  return { ...runtime, store, autotrade };
+  return { ...runtime, policies: runtime.store, store, autotrade };
 }
 
 describe("fee-aware autotrade math and guardrails", () => {
@@ -196,9 +196,11 @@ describe("fee-aware autotrade math and guardrails", () => {
 
   it("treats negative cross unrealized PnL as reducing effective available collateral", async () => {
     const { autotrade } = await makeEngine({ available: "150", crossUnrealizedPNL: "-60" });
+    await autotrade.stop();
     const tick = await autotrade.tick();
     assert.equal(tick.actions.length, 0);
     assert.match(tick.skipped.join(" "), /[Rr]eserve floor/);
+    await autotrade.stop();
   });
 
   it("rejects stop-loss distance beyond 40% of theoretical liquidation distance", () => {
@@ -296,6 +298,7 @@ describe("autotrade triggers and engine", () => {
 
   it("starts stopped and dry-run, ticks safely, and honors the kill switch", async () => {
     const { autotrade, store, calls } = await makeEngine();
+    await autotrade.stop();
     const status = await autotrade.status();
     assert.equal(status.engineStatus, "STOPPED");
     assert.equal(status.mode, "dry_run");
@@ -316,6 +319,107 @@ describe("autotrade triggers and engine", () => {
     assert.equal(stopped.engineStatus, "STOPPED");
     const triggers = await store.listTriggers();
     assert.equal(triggers.every((trigger) => trigger.status !== "ACTIVE"), true);
+    const saved = await store.loadConfig();
+    assert.equal(saved.manuallyStopped, true);
+  });
+
+  it("stays stopped and dry-run on boot until bitunix_autotrade_start", async () => {
+    const { autotrade, store, policies } = await makeEngine();
+    await store.saveConfig({
+      ...(await store.loadConfig()),
+      engineStatus: "RUNNING",
+      dryRun: false,
+      manuallyStopped: false,
+    });
+    const status = await autotrade.status();
+    assert.equal(status.engineStatus, "STOPPED");
+    assert.equal(status.mode, "dry_run");
+    const config = status.config as { extraScalpEnabled: boolean; manuallyStopped: boolean; dryRun: boolean };
+    assert.equal(config.dryRun, true);
+    assert.equal(config.manuallyStopped, false);
+    const policy = await policies.load();
+    assert.equal(policy.dryRun, true);
+    const events = (status.recentEvents as Array<{ message: string }>).map((event) => event.message);
+    assert.equal(
+      events.some((message) => message.includes("Process start left autotrade stopped until bitunix_autotrade_start")),
+      true,
+    );
+    assert.equal((await store.loadExtraScalpState()).lastMonitorAt, 0);
+
+    await autotrade.start({ mode: "live", confirmLive: true });
+    const started = Date.now();
+    let lastMonitorAt = 0;
+    while (Date.now() - started < 2000) {
+      lastMonitorAt = (await store.loadExtraScalpState()).lastMonitorAt;
+      if (lastMonitorAt > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(lastMonitorAt > 0);
+    await autotrade.stop();
+  });
+
+  it("stays stopped across boot when bitunix_autotrade_stop set manuallyStopped", async () => {
+    const first = await makeEngine();
+    await first.autotrade.stop();
+    const stopped = await first.store.loadConfig();
+    assert.equal(stopped.manuallyStopped, true);
+    assert.equal(stopped.engineStatus, "STOPPED");
+    resetAutotradeEngineForTests();
+    const restarted = new AutotradeEngine({
+      client: first.client,
+      policies: first.policies,
+      engine: first.engine,
+      store: first.store,
+    });
+    const status = await restarted.status();
+    assert.equal(status.engineStatus, "STOPPED");
+    assert.equal(status.mode, "dry_run");
+    const config = status.config as { manuallyStopped: boolean };
+    assert.equal(config.manuallyStopped, true);
+    const events = (status.recentEvents as Array<{ message: string }>).map((event) => event.message);
+    assert.equal(
+      events.some((message) => message.includes("Process start left autotrade stopped until bitunix_autotrade_start")),
+      true,
+    );
+    await restarted.stop();
+  });
+
+  it("reclaims a stale tick lock after 45 seconds instead of wedging", async () => {
+    const { autotrade, store } = await makeEngine();
+    await autotrade.stop();
+    const held = await store.tryAcquireLock("tick", 1_700_000_100_000 - 46_000, 45_000);
+    assert.equal(held.acquired, true);
+    const blocked = await store.tryAcquireLock("tick", 1_700_000_100_000 - 10_000, 45_000);
+    assert.equal(blocked.acquired, false);
+    const tick = await autotrade.tick();
+    assert.notEqual(tick.plan.reasons[0], "Tick already in progress");
+    await autotrade.stop();
+  });
+
+  it("times out hung Bitunix fetches so the tick lock cannot stick forever", async () => {
+    const { BitunixClient } = await import("../src/bitunix/client.js");
+    const client = new BitunixClient({
+      baseUrl: "https://fapi.bitunix.com",
+      fetchImpl: (_input, init) =>
+        new Promise((_, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error("missing abort signal"));
+            return;
+          }
+          if (signal.aborted) {
+            reject(signal.reason ?? new Error("aborted"));
+            return;
+          }
+          signal.addEventListener("abort", () => {
+            reject(signal.reason ?? new Error("aborted"));
+          });
+        }),
+    });
+    const started = Date.now();
+    await assert.rejects(() => client.getTickers(["SOLUSDT"]), /timed out after 15000 ms/);
+    assert.ok(Date.now() - started >= 14_000);
+    assert.ok(Date.now() - started < 20_000);
   });
 
   it("kill switch can cancel open orders and close positions", async () => {
@@ -335,7 +439,7 @@ describe("autotrade triggers and engine", () => {
     const runtime = await makeEngine();
     const server = createMcpServer({
       client: runtime.client,
-      policies: runtime.store,
+      policies: runtime.policies,
       engine: runtime.engine,
       autotrade: runtime.autotrade,
     });
@@ -344,6 +448,7 @@ describe("autotrade triggers and engine", () => {
     const client = new Client({ name: "autotrade-test", version: "1.0.0" });
     await client.connect(clientTransport);
 
+    await runtime.autotrade.stop();
     const status = await client.callTool({ name: "bitunix_autotrade_status", arguments: {} });
     const statusText = status.content[0] && "text" in status.content[0] ? status.content[0].text : "";
     assert.match(statusText, /"engineStatus": "STOPPED"/);

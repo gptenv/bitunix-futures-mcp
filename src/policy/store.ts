@@ -1,7 +1,9 @@
 import {
   DEFAULT_RISK_POLICY,
+  isPersistedNonNegativeNumber,
+  mergeRiskPolicy,
   normalizeSymbolList,
-  riskPolicyPatchSchema,
+  readReserveFloorUsdt,
   riskPolicySchema,
   type RiskPolicy,
   type RiskPolicyPatch,
@@ -30,7 +32,14 @@ export function normalizePolicy(policy: RiskPolicy): RiskPolicy {
 }
 
 export function parseStoredPolicy(raw: unknown): RiskPolicy {
-  return normalizePolicy(riskPolicySchema.parse({ ...DEFAULT_RISK_POLICY, ...(raw as object) }));
+  const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const parsed = normalizePolicy(riskPolicySchema.parse({ ...DEFAULT_RISK_POLICY, ...source }));
+  if (Object.prototype.hasOwnProperty.call(source, "minUnallocatedReserveUsdt")) {
+    parsed.minUnallocatedReserveUsdt = readReserveFloorUsdt(source.minUnallocatedReserveUsdt);
+  } else if (!isPersistedNonNegativeNumber(parsed.minUnallocatedReserveUsdt)) {
+    parsed.minUnallocatedReserveUsdt = DEFAULT_RISK_POLICY.minUnallocatedReserveUsdt;
+  }
+  return parsed;
 }
 
 abstract class BasePolicyStore implements PolicyStore {
@@ -40,14 +49,7 @@ abstract class BasePolicyStore implements PolicyStore {
 
   async update(patch: RiskPolicyPatch): Promise<RiskPolicy> {
     const current = await this.load();
-    const parsedPatch = riskPolicyPatchSchema.parse(patch);
-    const next = normalizePolicy(
-      riskPolicySchema.parse({
-        ...current,
-        ...parsedPatch,
-      }),
-    );
-    return this.save(next);
+    return this.save(normalizePolicy(mergeRiskPolicy(current, patch)));
   }
 }
 

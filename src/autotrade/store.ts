@@ -5,13 +5,22 @@ import {
   type AutotradeConfigPatch,
   type AutotradeEvent,
   type AutotradeTrigger,
-  autotradeConfigPatchSchema,
   autotradeConfigSchema,
+  parseAutotradeConfigPatch,
 } from "./config.js";
 import {
   EMPTY_EXTRA_SCALP_STATE,
   type ExtraScalpState,
 } from "./extra-scalp.js";
+import { EMPTY_VOLATILE_TREND_STATE, type VolatileTrendState } from "./volatile-trend.js";
+
+export type AutotradeLockName = "tick" | "extraScalp" | "volatileTrend";
+
+export interface AutotradeLockResult {
+  acquired: boolean;
+  reclaimed: boolean;
+  heldAt?: number;
+}
 
 export interface PolicyKvLike {
   get(key: string): Promise<string | null>;
@@ -30,6 +39,10 @@ export interface AutotradeStore {
   listEvents(limit?: number): Promise<AutotradeEvent[]>;
   loadExtraScalpState(): Promise<ExtraScalpState>;
   saveExtraScalpState(state: ExtraScalpState): Promise<ExtraScalpState>;
+  loadVolatileTrendState(): Promise<VolatileTrendState>;
+  saveVolatileTrendState(state: VolatileTrendState): Promise<VolatileTrendState>;
+  tryAcquireLock(name: AutotradeLockName, nowMs: number, ttlMs: number): Promise<AutotradeLockResult>;
+  releaseLock(name: AutotradeLockName): Promise<void>;
   /**
    * Optional persisted runtime counters (order timestamps and symbol cooldowns).
    * Lets stateless Worker isolates and cron ticks share rate-limit state.
@@ -44,12 +57,38 @@ export interface AutotradeStore {
   claimSafeBoot?(): Promise<boolean>;
 }
 
+export function normalizeExtraScalpState(state: Partial<ExtraScalpState> | undefined): ExtraScalpState {
+  return {
+    positions: Array.isArray(state?.positions) ? state.positions.map((position) => ({ ...position })) : [],
+    closesCount: Number(state?.closesCount ?? 0),
+    realizedNetProfitUsdt: Number(state?.realizedNetProfitUsdt ?? 0),
+    lastMonitorAt: Number(state?.lastMonitorAt ?? 0),
+    lastSkipReason: typeof state?.lastSkipReason === "string" ? state.lastSkipReason : "",
+    lastCycleSummary: typeof state?.lastCycleSummary === "string" ? state.lastCycleSummary : "",
+  };
+}
+
+export function normalizeVolatileTrendState(state: Partial<VolatileTrendState> | undefined): VolatileTrendState {
+  return {
+    positions: Array.isArray(state?.positions) ? state.positions.map((position) => ({ ...position })) : [],
+    closesCount: Number(state?.closesCount ?? 0),
+    tpClosesCount: Number(state?.tpClosesCount ?? 0),
+    slClosesCount: Number(state?.slClosesCount ?? 0),
+    realizedPnlUsdt: Number(state?.realizedPnlUsdt ?? 0),
+    lastMonitorAt: Number(state?.lastMonitorAt ?? 0),
+    lastSkipReason: typeof state?.lastSkipReason === "string" ? state.lastSkipReason : "",
+    lastCycleSummary: typeof state?.lastCycleSummary === "string" ? state.lastCycleSummary : "",
+  };
+}
+
 export class MemoryAutotradeStore implements AutotradeStore {
   readonly location: string;
   private config: AutotradeConfig;
   private triggers: AutotradeTrigger[] = [];
   private events: AutotradeEvent[] = [];
   private extraScalp: ExtraScalpState = { ...EMPTY_EXTRA_SCALP_STATE, positions: [] };
+  private volatileTrend: VolatileTrendState = { ...EMPTY_VOLATILE_TREND_STATE, positions: [] };
+  private locks = new Map<AutotradeLockName, number>();
 
   constructor(initial: AutotradeConfig = DEFAULT_AUTOTRADE_CONFIG, location = "memory:autotrade") {
     this.location = location;
@@ -66,7 +105,7 @@ export class MemoryAutotradeStore implements AutotradeStore {
   }
 
   async updateConfig(patch: AutotradeConfigPatch): Promise<AutotradeConfig> {
-    const parsed = autotradeConfigPatchSchema.parse(patch);
+    const parsed = parseAutotradeConfigPatch(patch);
     return this.saveConfig(autotradeConfigSchema.parse({ ...this.config, ...parsed }));
   }
 
@@ -95,19 +134,34 @@ export class MemoryAutotradeStore implements AutotradeStore {
   }
 
   async loadExtraScalpState(): Promise<ExtraScalpState> {
-    return {
-      ...this.extraScalp,
-      positions: this.extraScalp.positions.map((position) => ({ ...position })),
-    };
+    return normalizeExtraScalpState(this.extraScalp);
   }
 
   async saveExtraScalpState(state: ExtraScalpState): Promise<ExtraScalpState> {
-    this.extraScalp = {
-      closesCount: state.closesCount,
-      realizedNetProfitUsdt: state.realizedNetProfitUsdt,
-      lastMonitorAt: state.lastMonitorAt,
-      positions: state.positions.map((position) => ({ ...position })),
-    };
+    this.extraScalp = normalizeExtraScalpState(state);
     return this.loadExtraScalpState();
+  }
+
+  async loadVolatileTrendState(): Promise<VolatileTrendState> {
+    return normalizeVolatileTrendState(this.volatileTrend);
+  }
+
+  async saveVolatileTrendState(state: VolatileTrendState): Promise<VolatileTrendState> {
+    this.volatileTrend = normalizeVolatileTrendState(state);
+    return this.loadVolatileTrendState();
+  }
+
+  async tryAcquireLock(name: AutotradeLockName, nowMs: number, ttlMs: number): Promise<AutotradeLockResult> {
+    const heldAt = this.locks.get(name);
+    if (heldAt !== undefined && nowMs - heldAt < ttlMs) {
+      return { acquired: false, reclaimed: false, heldAt };
+    }
+    const reclaimed = heldAt !== undefined;
+    this.locks.set(name, nowMs);
+    return { acquired: true, reclaimed, heldAt };
+  }
+
+  async releaseLock(name: AutotradeLockName): Promise<void> {
+    this.locks.delete(name);
   }
 }
