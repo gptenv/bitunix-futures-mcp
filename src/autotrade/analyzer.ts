@@ -35,9 +35,10 @@ export async function analyzeMarkets(
   config: AutotradeConfig,
   scaling?: ScalingSnapshot,
   maxMarginPerTradeUsdt = 100,
+  options?: { anyMarket?: boolean },
 ): Promise<{ universe: number; markets: AnalyzedMarket[] }> {
   const listed = await listMarkets(client, {
-    altcoinOnly: config.altcoinOnly,
+    altcoinOnly: options?.anyMarket ? false : config.altcoinOnly,
     usdtPerpetualsOnly: true,
     minQuoteVolume24h: 1_000_000,
     symbols: config.symbols.length > 0 ? config.symbols : undefined,

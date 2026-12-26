@@ -2,6 +2,7 @@ import type { PendingPosition } from "../bitunix/types.js";
 import { toNumber } from "../util/numbers.js";
 import type { AnalyzedMarket } from "./analyzer.js";
 import type { AutotradeConfig, AutotradeTrigger, TriggerType } from "./config.js";
+import { normalizePositionSide } from "./extra-scalp.js";
 
 function triggerId(type: TriggerType, symbol: string | undefined, threshold: number): string {
   return `${type}:${symbol ?? "ACCOUNT"}:${threshold}`;
@@ -84,7 +85,7 @@ export function armTriggersFromAnalysis(
 
   for (const position of positions) {
     const entry = toNumber(position.avgOpenPrice);
-    const side = position.side === "SHORT" ? "SHORT" : "LONG";
+    const side = normalizePositionSide(position.side);
     armed.push({
       id: triggerId("PNL_TAKE_PROFIT", `${position.symbol}:${position.positionId}`, 8),
       type: "PNL_TAKE_PROFIT",
@@ -156,13 +157,15 @@ export function triggerFired(
       const mark = market?.markPrice ?? entry;
       const moveBps = entry > 0 ? (Math.abs(mark - entry) / entry) * 10_000 : 0;
       const profitable =
-        position.side === "SHORT" ? mark < entry : mark > entry;
+        normalizePositionSide(position.side) === "SHORT" ? mark < entry : mark > entry;
       return profitable && moveBps >= trigger.threshold;
     }
     case "DRAWDOWN_HEDGE": {
       const position = positions.find((row) => trigger.symbol === row.symbol && trigger.id.includes(row.positionId));
       if (!position || !market) return false;
-      return position.side === "SHORT" ? market.markPrice >= trigger.threshold : market.markPrice <= trigger.threshold;
+      return normalizePositionSide(position.side) === "SHORT"
+        ? market.markPrice >= trigger.threshold
+        : market.markPrice <= trigger.threshold;
     }
     case "RESERVE_FLOOR_BREACH":
       return reserveHeadroomUsdt < 0;

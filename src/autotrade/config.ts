@@ -22,6 +22,12 @@ export const autotradeConfigSchema = z.object({
   symbols: z.array(z.string().min(1)).default([]),
   altcoinOnly: z.boolean().default(true),
   dynamicScaling: z.boolean().default(true),
+  extraScalpEnabled: z.boolean().default(true),
+  extraScalpMonitorIntervalSec: z.number().int().min(10).max(300).default(30),
+  extraScalpMinNetProfitUsdt: z.number().nonnegative().default(0.1),
+  extraScalpMaxPositions: z.number().int().min(0).max(8).default(0),
+  extraScalpMarginPerOrderUsdt: z.number().nonnegative().default(0),
+  extraScalpMaxLeverage: z.number().int().min(1).max(AUTOTRADE_HARD_MAX_LEVERAGE).default(3),
 });
 
 export type AutotradeConfig = z.infer<typeof autotradeConfigSchema>;

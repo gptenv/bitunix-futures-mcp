@@ -61,19 +61,52 @@ export async function handleWorkerRequest(request: Request, env: RuntimeEnv): Pr
   }
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Cron-driven autotrade driver. Cloudflare Workers cannot keep an in-process
  * timer loop alive between requests, so a scheduled trigger runs one tick
  * whenever the persisted engine state is RUNNING. A STOPPED engine is a no-op.
+ *
+ * The extra scalp monitor is also driven here. Cron Triggers fire at most once
+ * per minute, so when the configured monitor interval is under a minute the
+ * handler runs the monitor, waits one interval, and runs it again, giving the
+ * requested ~30 second cadence. Each pass re-reads persisted state and stops
+ * early if the engine was stopped in the meantime.
  */
-export async function handleScheduledTick(env: RuntimeEnv): Promise<{ ran: boolean; reason?: string }> {
+export async function handleScheduledTick(
+  env: RuntimeEnv,
+  options: { sleep?: (ms: number) => Promise<void> } = {},
+): Promise<{ ran: boolean; reason?: string; extraScalpPasses?: number }> {
   const runtime = createRuntime(env);
-  const status = (await runtime.autotrade.status()) as { engineStatus?: string };
+  const status = (await runtime.autotrade.status()) as {
+    engineStatus?: string;
+    config?: { extraScalpEnabled?: boolean; extraScalpMonitorIntervalSec?: number };
+  };
   if (status.engineStatus !== "RUNNING") {
     return { ran: false, reason: "autotrade engine is STOPPED" };
   }
   await runtime.autotrade.tick();
-  return { ran: true };
+  let extraScalpPasses = 0;
+  const monitorOnce = async (): Promise<boolean> => {
+    const config = await runtime.autotradeStore.loadConfig();
+    if (config.engineStatus !== "RUNNING" || !config.extraScalpEnabled) return false;
+    await runtime.autotrade.monitorExtraScalps();
+    extraScalpPasses += 1;
+    return true;
+  };
+  if (await monitorOnce()) {
+    const intervalSec = status.config?.extraScalpMonitorIntervalSec ?? 30;
+    if (intervalSec < 60) {
+      const nodeTest =
+        typeof process !== "undefined" && Boolean(process.env?.NODE_TEST_CONTEXT);
+      await (options.sleep ?? (nodeTest ? async () => undefined : sleep))(intervalSec * 1000);
+      await monitorOnce();
+    }
+  }
+  return { ran: true, extraScalpPasses };
 }
 
 export default {

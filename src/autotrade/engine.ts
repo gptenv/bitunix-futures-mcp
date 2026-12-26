@@ -3,6 +3,7 @@ import type { PendingPosition } from "../bitunix/types.js";
 import type { PolicyStore } from "../policy/store.js";
 import { TradingEngine } from "../trading/engine.js";
 import { toNumber } from "../util/numbers.js";
+import { estimateInitialMargin } from "../policy/guards.js";
 import { evaluateAutotradeEntry } from "../risk/guardrails.js";
 import { analyzeMarkets, type AnalyzedMarket } from "./analyzer.js";
 import {
@@ -12,13 +13,27 @@ import {
   type AutotradeTrigger,
 } from "./config.js";
 import {
+  candidateFitsExtraScalp,
+  computeExtraScalpPlan,
+  extraScalpStopPrice,
+  liveMarkForTracked,
+  normalizePositionSide,
+  rankExtraScalpCandidates,
+  resolveTakerFeeRate,
+  selectIndividualExtraScalpCloses,
+  type ExtraScalpMark,
+  type ExtraScalpPlan,
+  type ExtraScalpPosition,
+  type ExtraScalpState,
+} from "./extra-scalp.js";
+import {
   applyScalingToConfig,
   computeScaling,
   positionsFromPending,
   type ScalingSnapshot,
 } from "./scaling.js";
 import type { AutotradeStore } from "./store.js";
-import { buildLeg, planStrategy, type StrategyPlan } from "./strategy.js";
+import { buildLeg, planStrategy, sizeLegQty, type StrategyPlan } from "./strategy.js";
 import { armTriggersFromAnalysis, triggerFired } from "./triggers.js";
 
 const ENTRY_TRIGGER_TYPES = new Set([
@@ -57,7 +72,9 @@ function eventId(nowMs: number): string {
 
 export class AutotradeEngine {
   private loopTimer: ReturnType<typeof setTimeout> | undefined;
+  private extraScalpTimer: ReturnType<typeof setTimeout> | undefined;
   private ticking = false;
+  private monitoringExtraScalps = false;
   private orderTimes: number[] = [];
   private cooldowns = new Map<string, number>();
   private bootstrapped = false;
@@ -89,9 +106,12 @@ export class AutotradeEngine {
     const triggers = (await this.deps.store.listTriggers()).filter((trigger) => trigger.status === "ACTIVE");
     const events = await this.deps.store.listEvents(20);
     let positions: unknown[] = [];
+    let riskPositions: PendingPosition[] = [];
     let reserveHeadroom: number | undefined;
     let realized = 0;
     let unrealized = 0;
+    let equityUsdt = 0;
+    let openMarginUsdt = 0;
     let scaling = computeScaling({
       policy,
       config,
@@ -105,6 +125,9 @@ export class AutotradeEngine {
         const snapshot = await this.deps.engine.getPositionsSnapshot();
         positions = Array.isArray(snapshot.positions) ? snapshot.positions : [];
         const risk = await this.deps.engine.accountRiskSnapshot(policy);
+        riskPositions = risk.positions;
+        equityUsdt = risk.equityUsdt;
+        openMarginUsdt = risk.openMarginUsdt;
         scaling = computeScaling({
           policy,
           config,
@@ -120,11 +143,13 @@ export class AutotradeEngine {
         positions = [];
       }
     }
+    const extraScalp = await this.extraScalpStatus(config, policy, scaling, riskPositions, equityUsdt, openMarginUsdt);
     return {
       engineStatus: config.engineStatus,
       mode: config.dryRun ? "dry_run" : "live",
       config,
       scaling,
+      extraScalp,
       activeTriggers: triggers,
       openPositions: positions,
       reserveHeadroomUsdt: reserveHeadroom,
@@ -156,6 +181,11 @@ export class AutotradeEngine {
       throw new Error("Live autotrade can only be armed with bitunix_autotrade_start and confirmLive=true");
     }
     const { minUnallocatedReserveUsdt, ...configPatch } = patch;
+    if (configPatch.symbols) {
+      configPatch.symbols = [
+        ...new Set(configPatch.symbols.map((symbol) => symbol.trim().toUpperCase()).filter(Boolean)),
+      ];
+    }
     const next = await this.deps.store.updateConfig(configPatch);
     if (patch.dailyLossTimezone) {
       await this.deps.policies.update({ dailyLossTimezone: patch.dailyLossTimezone });
@@ -174,7 +204,7 @@ export class AutotradeEngine {
       throw new Error("Live autotrade requires confirmLive=true");
     }
     const dryRun = input.mode !== "live";
-    const config = await this.deps.store.updateConfig({ dryRun });
+    const config = await this.deps.store.loadConfig();
     const running = await this.deps.store.saveConfig({ ...config, engineStatus: "RUNNING", dryRun });
     if (!dryRun) {
       await this.deps.policies.update({ dryRun: false, preauthorizedTrading: true, preferredMarginMode: "ISOLATED" });
@@ -190,6 +220,7 @@ export class AutotradeEngine {
       positions: positionsFromPending(risk.positions),
     });
     this.armLoop(scaling.tickIntervalMs);
+    this.armExtraScalpLoop(running.extraScalpMonitorIntervalSec * 1000);
     await this.log("start", `Autotrade started in ${dryRun ? "dry_run" : "live"} mode`);
     return { engineStatus: running.engineStatus, mode: dryRun ? "dry_run" : "live", config: running };
   }
@@ -628,6 +659,400 @@ export class AutotradeEngine {
   private clearLoop(): void {
     if (this.loopTimer) clearTimeout(this.loopTimer);
     this.loopTimer = undefined;
+    if (this.extraScalpTimer) clearTimeout(this.extraScalpTimer);
+    this.extraScalpTimer = undefined;
+  }
+
+  private armExtraScalpLoop(intervalMs: number): void {
+    if (this.extraScalpTimer) clearTimeout(this.extraScalpTimer);
+    const schedule = (nextIntervalMs: number) => {
+      this.extraScalpTimer = setTimeout(() => {
+        void this.monitorExtraScalps()
+          .catch(() => undefined)
+          .finally(() => {
+            void this.deps.store.loadConfig().then((config) => {
+              if (config.engineStatus !== "RUNNING" || !config.extraScalpEnabled) return;
+              schedule(config.extraScalpMonitorIntervalSec * 1000);
+            });
+          });
+      }, nextIntervalMs);
+    };
+    schedule(intervalMs);
+  }
+
+  async monitorExtraScalps(): Promise<Record<string, unknown>> {
+    if (this.monitoringExtraScalps) {
+      return { skipped: ["non-overlapping extra scalp monitor"] };
+    }
+    this.monitoringExtraScalps = true;
+    await this.restoreRuntimeState();
+    try {
+      return await this.runExtraScalpMonitor();
+    } finally {
+      await this.persistRuntimeState();
+      this.monitoringExtraScalps = false;
+    }
+  }
+
+  private async extraScalpStatus(
+    config: AutotradeConfig,
+    policy: Awaited<ReturnType<PolicyStore["load"]>>,
+    scaling: ScalingSnapshot,
+    livePositions: PendingPosition[],
+    equityUsdt: number,
+    openMarginUsdt: number,
+  ): Promise<Record<string, unknown>> {
+    const state = await this.deps.store.loadExtraScalpState();
+    const plan = computeExtraScalpPlan({ config, policy, scaling, equityUsdt, openMarginUsdt });
+    const marks = await this.markTrackedExtraPositions(state.positions, livePositions);
+    return {
+      config: {
+        extraScalpEnabled: config.extraScalpEnabled,
+        extraScalpMonitorIntervalSec: config.extraScalpMonitorIntervalSec,
+        extraScalpMinNetProfitUsdt: config.extraScalpMinNetProfitUsdt,
+        extraScalpMaxPositions: config.extraScalpMaxPositions,
+        extraScalpMarginPerOrderUsdt: config.extraScalpMarginPerOrderUsdt,
+        extraScalpMaxLeverage: config.extraScalpMaxLeverage,
+      },
+      safeTargetPositions: plan.safeTargetPositions,
+      marginPerOrderUsdt: plan.marginPerOrderUsdt,
+      leverage: plan.leverage,
+      positions: marks,
+      lastMonitorAt: state.lastMonitorAt,
+      closesCount: state.closesCount,
+      realizedNetProfitUsdt: state.realizedNetProfitUsdt,
+    };
+  }
+
+  private async markTrackedExtraPositions(
+    tracked: ExtraScalpPosition[],
+    livePositions: PendingPosition[],
+  ): Promise<Array<ExtraScalpMark & { positionId: string; clientId: string; marginUsdt: number; openedAt: number }>> {
+    const symbols = [...new Set(tracked.map((row) => row.symbol))];
+    const tickers = symbols.length > 0 ? await this.deps.client.getTickers(symbols).catch(() => []) : [];
+    const markBySymbol = new Map(tickers.map((ticker) => [ticker.symbol.toUpperCase(), toNumber(ticker.markPrice)]));
+    return tracked.map((row) => {
+      const live = livePositions.find((position) => position.positionId === row.positionId);
+      const mark = liveMarkForTracked(row, row.simulated ? undefined : live, markBySymbol.get(row.symbol.toUpperCase()) ?? row.entryPrice);
+      return {
+        ...mark,
+        positionId: row.positionId,
+        clientId: row.clientId,
+        marginUsdt: row.marginUsdt,
+        openedAt: row.openedAt,
+      };
+    });
+  }
+
+  private async runExtraScalpMonitor(): Promise<Record<string, unknown>> {
+    const config = await this.bootstrapSafeState();
+    const policy = await this.deps.policies.load();
+    const state = await this.deps.store.loadExtraScalpState();
+    const nowMs = this.now();
+    if (!config.extraScalpEnabled) {
+      state.lastMonitorAt = nowMs;
+      await this.deps.store.saveExtraScalpState(state);
+      return { enabled: false, closed: [], opened: [], lastMonitorAt: nowMs };
+    }
+
+    const risk = await this.deps.engine.accountRiskSnapshot(policy);
+    const livePositions = risk.positions.length > 0 ? risk.positions : this.deps.client.hasCredentials() ? await this.safePositions() : [];
+    const scaling = computeScaling({
+      policy,
+      config,
+      equityUsdt: risk.equityUsdt,
+      availableUsdt: Number.isFinite(risk.availableUsdt) ? risk.availableUsdt : 0,
+      openMarginUsdt: risk.openMarginUsdt,
+      positions: positionsFromPending(livePositions),
+    });
+    const plan = computeExtraScalpPlan({
+      config,
+      policy,
+      scaling,
+      equityUsdt: risk.equityUsdt,
+      openMarginUsdt: risk.openMarginUsdt,
+    });
+    const liveArmed =
+      config.engineStatus === "RUNNING" && !config.dryRun && !policy.dryRun && this.deps.client.hasCredentials();
+    const dryRun = !liveArmed;
+
+    if (!dryRun) {
+      state.positions = state.positions.filter((tracked) =>
+        livePositions.some((position) => position.positionId === tracked.positionId),
+      );
+    }
+
+    const marks = await this.markTrackedExtraPositions(state.positions, livePositions);
+    const due = selectIndividualExtraScalpCloses(marks, config.extraScalpMinNetProfitUsdt);
+    const closed: Array<Record<string, unknown>> = [];
+    const opened: Array<Record<string, unknown>> = [];
+    const skipped: string[] = [];
+
+    for (const mark of due) {
+      const tracked = state.positions.find((row) => row.positionId === mark.positionId);
+      if (!tracked) continue;
+      const closeResult = await this.closeTrackedExtraPosition(tracked, dryRun);
+      if (closeResult.closed) {
+        state.positions = state.positions.filter((row) => row.positionId !== tracked.positionId);
+        state.closesCount += 1;
+        state.realizedNetProfitUsdt += mark.estimatedNetProfitUsdt;
+        closed.push({
+          positionId: tracked.positionId,
+          symbol: tracked.symbol,
+          side: tracked.side,
+          estimatedNetProfitUsdt: mark.estimatedNetProfitUsdt,
+          dryRun,
+        });
+        await this.log("extra_scalp_close", `Closed extra scalp ${tracked.symbol} ${tracked.side}`, {
+          positionId: tracked.positionId,
+          estimatedNetProfitUsdt: mark.estimatedNetProfitUsdt,
+        });
+        const replacement = await this.openOneExtraScalp({
+          config,
+          policy,
+          scaling,
+          plan,
+          state,
+          livePositions,
+          dryRun,
+          reason: `replacement for ${tracked.positionId}`,
+        });
+        if (replacement.opened) opened.push(replacement.opened);
+        skipped.push(...replacement.skipped);
+      } else if (closeResult.reason) {
+        skipped.push(closeResult.reason);
+      }
+    }
+
+    while (state.positions.length < plan.safeTargetPositions) {
+      const fill = await this.openOneExtraScalp({
+        config,
+        policy,
+        scaling,
+        plan,
+        state,
+        livePositions,
+        dryRun,
+        reason: "maintain safe extra scalp target",
+      });
+      skipped.push(...fill.skipped);
+      if (!fill.opened) break;
+      opened.push(fill.opened);
+    }
+
+    state.lastMonitorAt = nowMs;
+    await this.deps.store.saveExtraScalpState(state);
+    return {
+      enabled: true,
+      dryRun,
+      safeTargetPositions: plan.safeTargetPositions,
+      closed,
+      opened,
+      skipped,
+      lastMonitorAt: nowMs,
+      closesCount: state.closesCount,
+      realizedNetProfitUsdt: state.realizedNetProfitUsdt,
+      positions: state.positions,
+    };
+  }
+
+  private async closeTrackedExtraPosition(
+    tracked: ExtraScalpPosition,
+    dryRun: boolean,
+  ): Promise<{ closed: boolean; reason?: string }> {
+    if (dryRun || tracked.simulated) {
+      return { closed: true };
+    }
+    try {
+      await this.deps.engine.closePosition({ positionId: tracked.positionId, source: "automated" });
+      return { closed: true };
+    } catch (error) {
+      return { closed: false, reason: error instanceof Error ? error.message : "extra scalp close failed" };
+    }
+  }
+
+  private async openOneExtraScalp(input: {
+    config: AutotradeConfig;
+    policy: Awaited<ReturnType<PolicyStore["load"]>>;
+    scaling: ScalingSnapshot;
+    plan: ExtraScalpPlan;
+    state: ExtraScalpState;
+    livePositions: PendingPosition[];
+    dryRun: boolean;
+    reason: string;
+  }): Promise<{ opened?: Record<string, unknown>; skipped: string[] }> {
+    const skipped: string[] = [];
+    if (input.plan.safeTargetPositions <= 0 || input.plan.marginPerOrderUsdt <= 0) {
+      return { skipped: ["extra scalp target is zero"] };
+    }
+    if (input.state.positions.length >= input.plan.safeTargetPositions && input.reason.startsWith("maintain")) {
+      return { skipped };
+    }
+
+    const analysis = await analyzeMarkets(
+      this.deps.client,
+      input.config,
+      { ...input.scaling, leverage: input.plan.leverage },
+      input.policy.maxMarginPerTradeUsdt,
+      { anyMarket: true },
+    );
+    const occupied = [
+      ...input.livePositions.map((position) => ({
+        symbol: position.symbol,
+        side: normalizePositionSide(position.side),
+      })),
+      ...input.state.positions.map((position) => ({ symbol: position.symbol, side: position.side })),
+    ];
+    const ranked = rankExtraScalpCandidates(analysis.markets, occupied);
+    const risk = await this.deps.engine.accountRiskSnapshot(input.policy);
+    let availableUsdt = Number.isFinite(risk.availableUsdt) ? risk.availableUsdt : 0;
+    let openMarginUsdt = risk.openMarginUsdt;
+
+    for (const candidate of ranked) {
+      if (
+        !candidateFitsExtraScalp({
+          market: candidate.market,
+          leverage: input.plan.leverage,
+          marginPerOrderUsdt: input.plan.marginPerOrderUsdt,
+          deployableUsdt: input.scaling.deployableUsdt,
+          maxMarginPerTradeUsdt: input.policy.maxMarginPerTradeUsdt,
+        })
+      ) {
+        skipped.push(`${candidate.market.symbol} does not fit extra scalp capital`);
+        continue;
+      }
+      if (this.isCoolingDown(candidate.market.symbol, input.config.symbolCooldownSec)) {
+        skipped.push(`${candidate.market.symbol} cooldown is active`);
+        continue;
+      }
+      const qty = sizeLegQty({
+        marginPerLegUsdt: input.plan.marginPerOrderUsdt,
+        leverage: input.plan.leverage,
+        price: candidate.market.markPrice,
+        minTradeVolume: candidate.market.minTradeVolume,
+        basePrecision: candidate.market.basePrecision,
+      });
+      const marginUsdt = estimateInitialMargin(toNumber(qty), candidate.market.markPrice, input.plan.leverage);
+      if (openMarginUsdt + marginUsdt > risk.equityUsdt * 0.55 + 1e-9) {
+        skipped.push("extra scalp would exceed 55% portfolio margin utilization");
+        continue;
+      }
+      const slPrice = extraScalpStopPrice({
+        side: candidate.side,
+        entryPrice: candidate.market.markPrice,
+        leverage: input.plan.leverage,
+        quotePrecision: candidate.market.quotePrecision,
+      });
+      const guard = evaluateAutotradeEntry({
+        policy: { ...input.policy, preferredMarginMode: "ISOLATED" },
+        config: {
+          ...input.config,
+          maxOpenLegs: Math.max(input.config.maxOpenLegs, input.plan.safeTargetPositions + input.livePositions.length),
+          maxOrdersPerMinute: input.scaling.maxOrdersPerMinute,
+        },
+        leverage: input.plan.leverage,
+        marginRequiredUsdt: marginUsdt,
+        availableUsdt,
+        openLegs: input.livePositions.length + input.state.positions.filter((row) => row.simulated).length,
+        dailyPnlUsdt: risk.dailyPnlUsdt,
+        entryPrice: candidate.market.markPrice,
+        slPrice: toNumber(slPrice),
+        side: candidate.side,
+        ordersInLastMinute: this.ordersInLastMinute(),
+        symbolCoolingDown: false,
+        equityUsdt: risk.equityUsdt,
+        openMarginUsdt,
+        positions: positionsFromPending(risk.positions),
+        effectiveReserveFloorUsdt: input.scaling.effectiveReserveFloorUsdt,
+      });
+      if (!guard.ok) {
+        skipped.push(...guard.reasons);
+        continue;
+      }
+
+      const clientId = `xscalp_${this.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const order = {
+        symbol: candidate.market.symbol,
+        qty,
+        side: candidate.side === "LONG" ? ("BUY" as const) : ("SELL" as const),
+        tradeSide: "OPEN" as const,
+        orderType: "MARKET" as const,
+        slPrice,
+        leverage: input.plan.leverage,
+        clientId,
+        source: "automated" as const,
+      };
+
+      if (input.dryRun) {
+        const tracked: ExtraScalpPosition = {
+          positionId: `sim_${clientId}`,
+          clientId,
+          symbol: candidate.market.symbol,
+          side: candidate.side,
+          entryPrice: candidate.market.markPrice,
+          qty: toNumber(qty),
+          marginUsdt,
+          openedAt: this.now(),
+          feeRate: resolveTakerFeeRate({}),
+          simulated: true,
+        };
+        input.state.positions.push(tracked);
+        this.noteOrder(candidate.market.symbol);
+        await this.log("extra_scalp_open", `Simulated extra scalp ${tracked.symbol} ${tracked.side}`, {
+          reason: input.reason,
+          clientId,
+        });
+        return {
+          opened: { dryRun: true, executed: false, payload: order, position: tracked, reason: input.reason },
+          skipped,
+        };
+      }
+
+      await this.deps.engine.setLeverageAndMarginMode({
+        symbol: candidate.market.symbol,
+        leverage: input.plan.leverage,
+        marginMode: "ISOLATED",
+        positionMode: "HEDGE",
+        source: "automated",
+      });
+      const knownIds = new Set(input.livePositions.map((position) => position.positionId));
+      await this.deps.engine.placeOrder(order);
+      this.noteOrder(candidate.market.symbol);
+      const refreshed = await this.safePositions();
+      const match = refreshed.find(
+        (position) =>
+          !knownIds.has(position.positionId) &&
+          position.symbol.toUpperCase() === candidate.market.symbol.toUpperCase() &&
+          normalizePositionSide(position.side) === candidate.side,
+      );
+      if (!match) {
+        skipped.push(`opened ${candidate.market.symbol} but could not match a new positionId`);
+        return { skipped };
+      }
+      const tracked: ExtraScalpPosition = {
+        positionId: match.positionId,
+        clientId,
+        symbol: match.symbol,
+        side: candidate.side,
+        entryPrice: toNumber(match.avgOpenPrice, candidate.market.markPrice),
+        qty: toNumber(match.qty, toNumber(qty)),
+        marginUsdt: toNumber(match.margin, marginUsdt),
+        openedAt: this.now(),
+        feeRate: resolveTakerFeeRate({}),
+      };
+      input.state.positions.push(tracked);
+      input.livePositions.push(match);
+      availableUsdt -= marginUsdt;
+      openMarginUsdt += marginUsdt;
+      await this.log("extra_scalp_open", `Opened extra scalp ${tracked.symbol} ${tracked.side}`, {
+        reason: input.reason,
+        positionId: tracked.positionId,
+      });
+      return { opened: { dryRun: false, executed: true, position: tracked, reason: input.reason }, skipped };
+    }
+
+    if (ranked.length === 0) skipped.push("no extra scalp candidate avoided duplicate symbol+side stacking");
+    return { skipped };
   }
 
   private async log(kind: string, message: string, detail?: Record<string, unknown>): Promise<void> {

@@ -346,7 +346,7 @@ export function createMcpServer(deps: ServerDeps): McpServer {
     {
       title: "Get autotrade engine status",
       description:
-        "Read the autonomous engine status, mode, config, scaling snapshot, active triggers, open-position summary, reserve headroom, session PnL, order-rate counter, and recent event log.",
+        "Read the autonomous engine status, mode, config, scaling snapshot, extra scalp monitor state, active triggers, open-position summary, reserve headroom, session PnL, order-rate counter, and recent event log.",
       inputSchema: {},
       annotations: readOnly,
     },
@@ -358,7 +358,7 @@ export function createMcpServer(deps: ServerDeps): McpServer {
     {
       title: "Configure the autotrade engine",
       description:
-        "Update autonomous scalping config. Does not start the engine. tickIntervalMs must be at least 5000 and maxOrdersPerMinute cannot exceed 12. minUnallocatedReserveUsdt syncs with the persisted risk policy; 0 selects the automatic hard minimum floor.",
+        "Update autonomous scalping config. Does not start the engine. tickIntervalMs must be at least 5000 and maxOrdersPerMinute cannot exceed 12. minUnallocatedReserveUsdt syncs with the persisted risk policy; 0 selects the automatic hard minimum floor. extraScalp* settings persist across start and status.",
       inputSchema: {
         marginPerLegUsdt: z.number().positive().max(25).optional(),
         leverage: z.number().int().min(1).max(5).optional(),
@@ -377,6 +377,12 @@ export function createMcpServer(deps: ServerDeps): McpServer {
         dryRun: z.boolean().optional(),
         dynamicScaling: z.boolean().optional(),
         minUnallocatedReserveUsdt: z.number().nonnegative().optional(),
+        extraScalpEnabled: z.boolean().optional(),
+        extraScalpMonitorIntervalSec: z.number().int().min(10).max(300).optional(),
+        extraScalpMinNetProfitUsdt: z.number().nonnegative().optional(),
+        extraScalpMaxPositions: z.number().int().min(0).max(8).optional(),
+        extraScalpMarginPerOrderUsdt: z.number().nonnegative().optional(),
+        extraScalpMaxLeverage: z.number().int().min(1).max(5).optional(),
       },
       annotations: writeSafe,
     },

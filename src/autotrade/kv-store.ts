@@ -8,6 +8,11 @@ import {
   type AutotradeEvent,
   type AutotradeTrigger,
 } from "./config.js";
+import {
+  EMPTY_EXTRA_SCALP_STATE,
+  type ExtraScalpPosition,
+  type ExtraScalpState,
+} from "./extra-scalp.js";
 import { MemoryAutotradeStore, type AutotradeStore, type PolicyKvLike } from "./store.js";
 
 export const AUTOTRADE_KV_CONFIG_KEY = "autotrade:config";
@@ -15,6 +20,7 @@ export const AUTOTRADE_KV_TRIGGERS_KEY = "autotrade:triggers";
 export const AUTOTRADE_KV_EVENTS_KEY = "autotrade:events";
 export const AUTOTRADE_KV_RUNTIME_KEY = "autotrade:runtime";
 export const AUTOTRADE_KV_BOOT_KEY = "autotrade:boot";
+export const AUTOTRADE_KV_EXTRA_SCALP_KEY = "autotrade:extra-scalp";
 
 const MAX_EVENTS = 200;
 
@@ -87,6 +93,28 @@ export class KvAutotradeStore implements AutotradeStore {
   private async readEvents(): Promise<AutotradeEvent[]> {
     const raw = await readJson<AutotradeEvent[]>(this.kv, AUTOTRADE_KV_EVENTS_KEY);
     return Array.isArray(raw) ? raw : [];
+  }
+
+  async loadExtraScalpState(): Promise<ExtraScalpState> {
+    const raw = await readJson<Partial<ExtraScalpState>>(this.kv, AUTOTRADE_KV_EXTRA_SCALP_KEY);
+    if (!raw || typeof raw !== "object") return { ...EMPTY_EXTRA_SCALP_STATE, positions: [] };
+    return {
+      positions: Array.isArray(raw.positions) ? raw.positions.map((position) => ({ ...(position as ExtraScalpPosition) })) : [],
+      closesCount: Number(raw.closesCount ?? 0) || 0,
+      realizedNetProfitUsdt: Number(raw.realizedNetProfitUsdt ?? 0) || 0,
+      lastMonitorAt: Number(raw.lastMonitorAt ?? 0) || 0,
+    };
+  }
+
+  async saveExtraScalpState(state: ExtraScalpState): Promise<ExtraScalpState> {
+    const stored: ExtraScalpState = {
+      closesCount: state.closesCount,
+      realizedNetProfitUsdt: state.realizedNetProfitUsdt,
+      lastMonitorAt: state.lastMonitorAt,
+      positions: state.positions.map((position) => ({ ...position })),
+    };
+    await this.kv.put(AUTOTRADE_KV_EXTRA_SCALP_KEY, JSON.stringify(stored));
+    return this.loadExtraScalpState();
   }
 
   async loadRuntimeState(): Promise<unknown> {

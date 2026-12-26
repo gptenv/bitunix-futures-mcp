@@ -8,6 +8,10 @@ import {
   autotradeConfigPatchSchema,
   autotradeConfigSchema,
 } from "./config.js";
+import {
+  EMPTY_EXTRA_SCALP_STATE,
+  type ExtraScalpState,
+} from "./extra-scalp.js";
 
 export interface PolicyKvLike {
   get(key: string): Promise<string | null>;
@@ -24,6 +28,8 @@ export interface AutotradeStore {
   replaceTriggers(triggers: AutotradeTrigger[]): Promise<void>;
   appendEvent(event: AutotradeEvent): Promise<void>;
   listEvents(limit?: number): Promise<AutotradeEvent[]>;
+  loadExtraScalpState(): Promise<ExtraScalpState>;
+  saveExtraScalpState(state: ExtraScalpState): Promise<ExtraScalpState>;
   /**
    * Optional persisted runtime counters (order timestamps and symbol cooldowns).
    * Lets stateless Worker isolates and cron ticks share rate-limit state.
@@ -43,6 +49,7 @@ export class MemoryAutotradeStore implements AutotradeStore {
   private config: AutotradeConfig;
   private triggers: AutotradeTrigger[] = [];
   private events: AutotradeEvent[] = [];
+  private extraScalp: ExtraScalpState = { ...EMPTY_EXTRA_SCALP_STATE, positions: [] };
 
   constructor(initial: AutotradeConfig = DEFAULT_AUTOTRADE_CONFIG, location = "memory:autotrade") {
     this.location = location;
@@ -85,5 +92,22 @@ export class MemoryAutotradeStore implements AutotradeStore {
 
   async listEvents(limit = 30): Promise<AutotradeEvent[]> {
     return this.events.slice(0, limit).map((event) => ({ ...event }));
+  }
+
+  async loadExtraScalpState(): Promise<ExtraScalpState> {
+    return {
+      ...this.extraScalp,
+      positions: this.extraScalp.positions.map((position) => ({ ...position })),
+    };
+  }
+
+  async saveExtraScalpState(state: ExtraScalpState): Promise<ExtraScalpState> {
+    this.extraScalp = {
+      closesCount: state.closesCount,
+      realizedNetProfitUsdt: state.realizedNetProfitUsdt,
+      lastMonitorAt: state.lastMonitorAt,
+      positions: state.positions.map((position) => ({ ...position })),
+    };
+    return this.loadExtraScalpState();
   }
 }
